@@ -10,7 +10,14 @@ func output(_ value: [String: Any], code: Int32 = 0) -> Never {
 }
 
 let args = CommandLine.arguments
-guard args.count >= 3 else { output(["ok": false, "error": "Usage: coreldraw-bridge status BUNDLE_ID | diagnose BUNDLE_ID | recover BUNDLE_ID | run BUNDLE_ID SCRIPT_PATH RESPONSE_PREFIX TIMEOUT_SECONDS"], code: 2) }
+if args.count >= 2 && args[1] == "verify-spot" {
+    guard args.count == 4 else {
+        output(["ok": false, "error": "Expected verify-spot PATH SPOT_NAME"], code: 2)
+    }
+    do { output(try PDFSpot.verify(path: args[2], name: args[3])) }
+    catch { output(["ok": false, "error": error.localizedDescription], code: 1) }
+}
+guard args.count >= 3 else { output(["ok": false, "error": "Usage: coreldraw-bridge status BUNDLE_ID | diagnose BUNDLE_ID | recover BUNDLE_ID | verify-spot PATH SPOT_NAME | run BUNDLE_ID SCRIPT_PATH RESPONSE_PREFIX TIMEOUT_SECONDS"], code: 2) }
 let bundleID = args[2]
 let installedURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
 let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
@@ -126,7 +133,6 @@ let scriptDir = ProcessInfo.processInfo.environment["CORELDRAW_SCRIPT_DIR"] ??
 let managedURL = URL(fileURLWithPath: scriptDir).appendingPathComponent(ManagedScript.fileName)
 let legacyURL = URL(fileURLWithPath: scriptDir).appendingPathComponent(ManagedScript.legacyFileName)
 let managedHeader = ManagedScript.header
-let idleScript = ManagedScript.idle
 var result: [String: Any]
 do {
     try FileManager.default.createDirectory(at: managedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -141,19 +147,18 @@ do {
     }
     let source = try String(contentsOfFile: path, encoding: .utf8)
     try (managedHeader + source).write(to: managedURL, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedURL.path)
     let ui = CorelAccessibility(pid: process.processIdentifier, timeout: timeout)
-    do { result = try ui.run(path: managedURL.path, prefix: args[4], beforeActivation: { try recovery.begin(prefix: args[4], bundleID: bundleID, pid: process.processIdentifier, managedPath: managedURL.path) }) }
-    catch { result = ["ok": false, "error": error.localizedDescription] }
-    result["timings"] = ui.timings
-    // Ordinary completion leaves an inert script instead of the last drawing mutation.
-    // A cleanup failure must not replace the script outcome, which has already happened.
     do {
-        try idleScript.write(to: managedURL, atomically: true, encoding: .utf8)
-        if ui.responseReceived { try recovery.complete() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: managedURL.path)
+        result = try ui.run(path: managedURL.path, prefix: args[4], beforeActivation: {
+            try recovery.begin(prefix: args[4], bundleID: bundleID, pid: process.processIdentifier, managedPath: managedURL.path)
+        })
     } catch {
-        let outcome = (try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "unavailable"
-        result = ["ok": false, "error": "Bridge cleanup failed after the script was dispatched: \(error.localizedDescription). The script outcome was: \(outcome). Inspect your document; the bridge may require recovery before the next script."]
+        result = ["ok": false, "error": error.localizedDescription]
     }
+    result["timings"] = ui.timings
+    result = ScriptResponse.finalize(result, confirmed: ui.responseReceived, dismissalError: ui.dismissalError,
+        resetScript: { try ManagedScript.reset(at: managedURL) }, clearRecovery: { try recovery.complete() },
+        recoveryRequired: recovery.required)
 } catch { result = ["ok": false, "error": error.localizedDescription] }
 output(result, code: (result["ok"] as? Bool) == true ? 0 : 1)

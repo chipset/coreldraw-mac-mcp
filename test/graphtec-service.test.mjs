@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import {mkdtemp,readFile,writeFile,utimes,rm} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createJob,encodeGPGL} from '../graphtec/job.mjs';
@@ -71,7 +72,6 @@ test('a hostname shares its resolved address lock and honors records keyed on th
   const dir=await fixture(t),path=join(dir,'job.json'),saved=await api.saveJob(path,job()),stateDir=join(dir,'state');
   const {lookup}=await import('node:dns/promises');const {address}=await lookup('localhost');
   assert.equal(await api.sendStatePath({host:'localhost',port:1,stateDir}),await api.sendStatePath({host:address,port:1,stateDir}));
-  const {createHash}=await import('node:crypto');
   const legacy=join(stateDir,createHash('sha256').update(JSON.stringify(['localhost',1])).digest('hex')+'.send.json');
   await writeFile(legacy,JSON.stringify({pid:999999,startedAt:new Date(0).toISOString()}));
   const options={jobPath:path,host:'localhost',port:1,sha256:saved.sha256,stateDir,aligned:true,panelMatched:true,verifyDevice:true};
@@ -82,4 +82,63 @@ test('a hostname shares its resolved address lock and honors records keyed on th
 test('an unresolvable cutter host fails before any lock or connection',async t=>{
   const dir=await fixture(t);
   await assert.rejects(api.sendStatePath({host:'no-such-cutter.invalid',port:9100,stateDir:dir}),/Cannot resolve/);
+});
+
+function oldStateKey(stateDir, host, port) {
+  const digest = createHash('sha256').update(JSON.stringify([host, port])).digest('hex');
+  return join(stateDir, digest + '.send.json');
+}
+
+test('alternate IPv6 spelling and IPv4-mapped addresses use one lock per endpoint', async t => {
+  const stateDir = await fixture(t);
+  const key = host => api.sendStatePath({ stateDir, host });
+  assert.equal(await key('::1'), await key('0:0:0:0:0:0:0:1'));
+  assert.equal(await key('::ffff:7f00:1'), await key('127.0.0.1'));
+  assert.equal(await key('::ffff:127.0.0.1'), await key('127.0.0.1'));
+});
+
+test('a legacy hostname record blocks a numeric send until the old name is acknowledged', async t => {
+  const dir = await fixture(t);
+  const saved = await api.saveJob(join(dir, 'job.json'), job());
+  let connections = 0;
+  const server = net.createServer(socket => { connections++; socket.destroy(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const port = server.address().port;
+  const host = 'no-such-cutter.invalid';
+  const path = oldStateKey(dir, host, port);
+  await writeFile(path, JSON.stringify({ host, port, status: 'in-flight', pid: 99999999 }));
+  const options = { jobPath: saved.path, host: '127.0.0.1', sha256: saved.sha256, port,
+    stateDir: dir, aligned: true, panelMatched: true, verifyDevice: true };
+  await assert.rejects(api.sendJob(options), /legacy|uncertain|previous/i);
+  assert.equal(connections, 0);
+  const cleared = await api.clearSendState({ host, port, stateDir: dir, acknowledgeUncertain: true });
+  assert.equal(cleared.cleared, true);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('concurrent recoveries of the same state never both claim to have cleared it', async t => {
+  const options = { stateDir: await fixture(t), host: '127.0.0.1', port: 1, acknowledgeUncertain: true };
+  const path = await api.sendStatePath(options);
+  await writeFile(path, JSON.stringify({ pid: 99999999, status: 'in-flight' }));
+  const results = await Promise.allSettled([api.clearSendState(options), api.clearSendState(options)]);
+  assert.equal(results.filter(r => r.value?.cleared).length, 1);
+  for (const r of results) if (r.status === 'rejected') assert.match(r.reason.message, /busy|in progress/i);
+});
+
+test('legacy address spelling blocks its canonical endpoint and preserves other ports', async t => {
+  const stateDir = await fixture(t);
+  const host = '::ffff:7f00:1';
+  const samePort = oldStateKey(stateDir, host, 1);
+  const otherPort = oldStateKey(stateDir, host, 2);
+  const record = port => JSON.stringify({ host, address: host, port, pid: 99999999 });
+  await writeFile(samePort, record(1));
+  await writeFile(otherPort, record(2));
+  const saved = await api.saveJob(join(stateDir, 'job.json'), job());
+  const options = { jobPath: saved.path, host: '127.0.0.1', sha256: saved.sha256, port: 1,
+    stateDir, aligned: true, panelMatched: true, verifyDevice: true };
+  await assert.rejects(api.sendJob(options), /previous|uncertain/i);
+  assert.equal((await api.clearSendState({ ...options, acknowledgeUncertain: true })).cleared, true);
+  await assert.rejects(readFile(samePort), { code: 'ENOENT' });
+  assert.equal(await readFile(otherPort, 'utf8'), record(2));
 });

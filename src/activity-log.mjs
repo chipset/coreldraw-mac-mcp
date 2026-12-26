@@ -25,10 +25,16 @@ function loggedArguments(tool, args) {
   if (tool === 'coreldraw_run_javascript' && typeof args?.code === 'string') {
     return { codeSha256: createHash('sha256').update(args.code).digest('hex'), codeLength: args.code.length };
   }
+  if (tool === 'coreldraw_batch' && Array.isArray(args?.steps)) {
+    const steps = args.steps.map(step => ({
+      ...step, arguments: loggedArguments(step.tool, step.arguments),
+    }));
+    return bounded({ ...args, steps });
+  }
   return bounded(args ?? {});
 }
 
-export function activityEntry({ tool, args, operation, startedAt, result, error }) {
+export function activityEntry({ tool, args, operation, startedAt, result, error, warnings }) {
   const message = error ? String(error.message || error) : undefined;
   const outcome = error ? 'error' : result?.partial === true || result?.status === 'failed' ? 'partial' : 'ok';
   return {
@@ -39,6 +45,7 @@ export function activityEntry({ tool, args, operation, startedAt, result, error 
     undoGroup: operation?.label,
     arguments: loggedArguments(tool, args),
     outcome,
+    warnings: warnings?.length ? warnings : undefined,
     // Errors after dispatch can mean the drawing changed even though the call failed.
     uncertain: error ? /may have|uncertain|partial|inspect/i.test(message) : undefined,
     error: message,
@@ -76,7 +83,16 @@ export async function readRecentActivity(limit = 50, path = activityLogPath()) {
     if (length < size) lines.shift();
     const entries = [];
     for (const line of lines.slice(-limit)) {
-      try { entries.push(JSON.parse(line)); } catch {}
+      try {
+        const entry = JSON.parse(line);
+        // Older batch records may contain source text, even in a cut-off preview.
+        if (entry.tool === 'coreldraw_batch') {
+          entry.arguments = entry.arguments?.truncated
+            ? { truncated: true }
+            : loggedArguments(entry.tool, entry.arguments);
+        }
+        entries.push(entry);
+      } catch { /* Ignore incomplete lines from an interrupted append. */ }
     }
     return { enabled: true, path, entries };
   } finally {

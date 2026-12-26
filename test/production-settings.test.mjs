@@ -10,7 +10,7 @@ const cacheDir = mkdtempSync(join(tmpdir(), 'coreldraw-font-cache-'));
 process.env.CORELDRAW_CACHE_DIR = cacheDir;
 
 import { buildPrintSettingsOperation, printSettingsTools } from '../src/print-settings.mjs';
-import { buildFontOperation, markListedFonts, readFontCache } from '../src/fonts.mjs';
+import { buildFontOperation, confirmMissingFonts, markListedFonts, readFontCache } from '../src/fonts.mjs';
 import { buildStyleOperation } from '../src/styles.mjs';
 import { buildOperation, tools } from '../src/tools.mjs';
 
@@ -100,6 +100,27 @@ test('print-and-cut preset sets one page, one copy and no tiling or marks, then 
   assert.deepEqual(result.warnings, []);
 });
 
+test('invalid preset pages and ranges fail before printer, copies or marks change', () => {
+  for (const invalid of [
+    { preset: 'print-and-cut', page: 99 },
+    { printRange: 'pages', pageRange: '1,2-3' },
+    { printRange: 'pages', pageRange: '2-1' },
+    { printRange: 'pages', pageRange: '0' },
+  ]) {
+    const fixture = printDoc();
+    const before = JSON.stringify(fixture.ps);
+    const operation = buildPrintSettingsOperation('coreldraw_set_print_settings', {
+      document: 'name:Art', printer: 'Roland Print', cropMarks: false, ...invalid,
+    });
+    assert.throws(() => run(operation, fixture), /page/i);
+    assert.equal(JSON.stringify(fixture.ps), before);
+  }
+  const valid = buildPrintSettingsOperation('coreldraw_set_print_settings', {
+    document: 'name:Art', printRange: 'pages', pageRange: '1-2',
+  });
+  assert.equal(run(valid, printDoc()).printSettings.pageRange, '1-2');
+});
+
 test('print settings fail when a value does not stick or the printer is unknown', () => {
   const stuck = printDoc({ sticky: false });
   const operation = buildPrintSettingsOperation('coreldraw_set_print_settings', { document: 'name:Art', registrationMarks: false });
@@ -120,7 +141,7 @@ test('print settings arguments are checked before anything runs', () => {
 });
 
 const fontHost = collection(['Helvetica', 'Arial', '@PingFang SC', 'Avenir Next', 'arial black']);
-const text = (id, fonts, mainFont = fonts[0]) => ({ StaticID: id, Type: 6, Text: { Story: { Font: mainFont,
+const text = (id, fonts, mainFont = fonts[0]) => ({ StaticID: id, Type: 6, PowerClip: null, Text: { Story: { Font: mainFont,
   Characters: collection(fonts.map(Font => ({ Font }))) } } });
 
 test('font list reads CorelDRAW once, then answers from the cache', async () => {
@@ -180,6 +201,35 @@ test('document fonts skips the slow font list read when the cache is fresh', asy
   assert.match(result.fontListSource, /^cache from /);
 });
 
+test('a truncated all-pages font scan cannot pass, including after macOS confirms a font', async () => {
+  const pages = Array.from({ length: 101 }, () => ({ Shapes: collection([]) }));
+  pages[0].Shapes = collection([text(1, ['Arial'])]);
+  pages[100].Shapes = collection([text(101, ['Unknown Font'])]);
+  const operation = await buildFontOperation('coreldraw_document_fonts', { allPages: true });
+  const native = run(operation, { host: { FontList: fontHost }, doc: { Pages: collection(pages) } });
+  assert.equal(native.allPagesTruncated, true);
+  assert.equal(markListedFonts(native, ['Arial']).status, 'unknown');
+  const confirmed = await confirmMissingFonts(markListedFonts(native, []), async () => ({ Arial: 'Arial' }));
+  assert.equal(confirmed.status, 'unknown');
+});
+
+test('unreadable PowerClip contents cannot produce a complete font report', async () => {
+  const operation = await buildFontOperation('coreldraw_document_fonts', {});
+  for (const container of [
+    { get PowerClip() { throw new Error('Unavailable'); } },
+    { PowerClip: { get Shapes() { throw new Error('Unavailable'); } } },
+    { PowerClip: { Shapes: { Count: 1, Item() { throw new Error('Unreadable child'); } } } },
+    { PowerClip: { Shapes: {} } },
+  ]) {
+    const fixture = Object.assign(container, { StaticID: 7, Type: 1 });
+    const doc = { Pages: collection([{ Shapes: collection([fixture, text(8, ['Arial'])]) }]), ActivePage: { Index: 1 } };
+    const native = run(operation, { host: { FontList: fontHost }, doc });
+    assert.equal(markListedFonts(native, ['Arial']).status, 'unknown');
+    assert.match(native.incomplete[0].reason, /PowerClip/);
+    assert.equal(native.textObjects, 1);
+  }
+});
+
 test('document fonts falls back to the main font and reports it as incomplete', async () => {
   const shape = { StaticID: 7, Type: 6, Text: { Story: { Font: 'Arial', get Characters() { throw new Error('unsupported'); } } } };
   const doc = { Pages: collection([{ Shapes: collection([shape]) }]), ActivePage: { Index: 1 } };
@@ -192,7 +242,7 @@ test('document fonts falls back to the main font and reports it as incomplete', 
 function styleSheet() {
   const styles = [{ Name: '~export~' }, { Name: 'Brand Fill', DisplayName: 'Brand Fill', IsStyleSet: false, BasedOn: null, CategoryName: 'fill' }];
   const sets = [{ Name: 'Heading Set', IsStyleSet: true, BasedOn: null }];
-  const colors = [{ Name: 'Brand Blue', HexValue: '#143CC8', PaletteIdentifier: 'doc-palette' }];
+  const colors = [{ Name: 'Brand Blue', ColorStyleName: 'Brand Blue', HexValue: '#143CC8', PaletteIdentifier: 'doc-palette' }];
   const calls = [];
   const sheet = {
     AllStyles: collection(styles), StyleSets: collection(sets), get AllColorStyles() { return collection(colors); },
@@ -270,6 +320,24 @@ test('color styles are applied by name or position and checked on each shape', (
   assert.throws(() => buildStyleOperation('coreldraw_apply_color_style', { name: 'a', index: 1 }), /exactly one/);
 });
 
+test('matching RGB and palette alone do not prove the requested color style link', () => {
+  const { sheet } = styleSheet();
+  const operation = buildStyleOperation('coreldraw_apply_color_style', { index: 1 });
+  const args = { index: 1, target: 'fill', ids: [1] };
+  const style = sheet.AllColorStyles.Item(1);
+  for (const [properties, expected] of [
+    [{ PaletteIdentifier: 'doc-palette' }, null],
+    [{ PaletteIdentifier: 'doc-palette', ColorStyleName: 'Different Blue' }, false],
+    [{ ColorStyleName: '' }, false],
+    [{}, null],
+  ]) {
+    if (!properties.PaletteIdentifier) delete style.PaletteIdentifier;
+    const shape = { StaticID: 1, Fill: { ApplyUniformFill() {}, UniformColor: { HexValue: '#143CC8', ...properties } } };
+    const result = run(operation, { args, doc: { StyleSheet: sheet }, getShape: () => shape });
+    assert.equal(result.shapes[0].linked, expected);
+  }
+});
+
 test('new production tools are registered and build full native scripts', async () => {
   for (const name of ['coreldraw_get_print_settings', 'coreldraw_set_print_settings', 'coreldraw_list_fonts', 'coreldraw_document_fonts',
     'coreldraw_list_styles', 'coreldraw_create_style', 'coreldraw_apply_style', 'coreldraw_create_color_style']) {
@@ -290,7 +358,6 @@ test('slow production tools ask for a longer timeout', async () => {
 });
 
 test('fonts missing from the CorelDRAW list are confirmed with macOS', async () => {
-  const { confirmMissingFonts } = await import('../src/fonts.mjs');
   const native = { status: 'fail', incomplete: [], missing: ['Courier', 'Brand Sans'],
     fonts: [{ font: 'Brand Sans', installed: false }, { font: 'Courier', installed: false }, { font: 'Helvetica', installed: true }] };
   const asked = [];

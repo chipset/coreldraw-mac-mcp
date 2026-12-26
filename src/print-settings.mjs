@@ -92,6 +92,17 @@ return {document:describeDocument(doc),printSettings:current,scale:scaleReport(c
 
 const setBody = `${readSettings}
 var ps=doc.PrintSettings,want=args.settings,before=readSettings();
+if(want.pageRange!==undefined){
+  var pageCount=doc.Pages.Count;
+  if(typeof pageCount!=='number'||!isFinite(pageCount)||pageCount<1)throw new Error('Document page count unavailable');
+  var intervals=want.pageRange.split(',');
+  for(var i=0;i<intervals.length;i++){
+    var endpoints=intervals[i].split('-'),first=Number(endpoints[0]),last=Number(endpoints[endpoints.length-1]);
+    if(first<1||last<first||last>pageCount)throw new Error('Page range '+intervals[i]+' is reversed or outside the document');
+  }
+}
+// Validate the page lookup before changing printer, placement or marks.
+if(args.page!==undefined)pageFit(before,args.page);
 if(want.printer!==undefined){
   var list=host.Printers,match=null;
   for(var i=1;i<=list.Count;i++){var p=list.Item(i);if(String(p.Name)===want.printer)match=p;}

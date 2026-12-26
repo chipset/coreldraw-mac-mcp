@@ -3,9 +3,61 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { buildOperation, tools } from '../src/tools.mjs';
+import { activityEntry } from '../src/activity-log.mjs';
 
 const js = code => ({ tool: 'coreldraw_run_javascript', arguments: { code } });
 const native = operation => vm.runInNewContext(`(function(){${operation.code}\n})()`, { JSON });
+
+test('a returned partial edit preserves its ledger and stops subsequent steps by default', async () => {
+  const failure = js('return {status:"failed",partial:true,completed:[61],error:"setter ignored"};');
+  for (const stopOnError of [true, false]) {
+    const op = await buildOperation('coreldraw_batch', { steps: [failure, js('return 2;')], stopOnError });
+    const response = native(op);
+    assert.equal(response.steps.length, stopOnError ? 1 : 2);
+    const result = await op.finish(response);
+    assert.equal(result.partial, true);
+    assert.equal(result.completed, stopOnError ? 0 : 1);
+    assert.equal(result.steps[0].ok, false);
+    assert.equal(result.steps[0].result.completed[0], 61);
+    assert.equal(result.steps[0].error, 'setter ignored');
+    assert.equal(result.steps[1].ok, !stopOnError);
+  }
+});
+
+test('batch bounds the full UTF-8 response and halts edits when evidence no longer fits', async () => {
+  const large = js('return "界".repeat(30000);');
+  const op = await buildOperation('coreldraw_batch', {
+    steps: [large, large, large, js('return 4;')], stopOnError: false,
+  });
+  const response = native(op);
+  assert.ok(Buffer.byteLength(JSON.stringify({ok:true, result:response})) <= 262144);
+  const result = await op.finish(response);
+  assert.equal(result.completed, 2);
+  assert.equal(result.steps[2].truncated, true);
+  assert.equal(result.steps[2].executed, true);
+  assert.equal(result.steps[3].skipped, true);
+  assert.equal(result.partial, true);
+});
+
+test('an unserializable batch result preserves previous evidence and stops execution', async () => {
+  const op = await buildOperation('coreldraw_batch', {
+    steps: [js('return 1;'), js('var obj={};obj.self=obj;return obj;'), js('return 3;')],
+  });
+  const result = await op.finish(native(op));
+  assert.equal(result.steps[0].result, 1);
+  assert.equal(result.steps[1].ok, false);
+  assert.equal(result.steps[2].skipped, true);
+});
+
+test('batch activity redacts raw JavaScript before applying the argument length bound', () => {
+  for (const suffix of ['', 'x'.repeat(4000)]) {
+    const code = 'return "private-source-' + suffix + '";';
+    const entry = activityEntry({tool:'coreldraw_batch', args:{steps:[js(code)]}, startedAt:Date.now()});
+    assert.equal(JSON.stringify(entry).includes('private-source'), false);
+    assert.equal(entry.arguments.steps[0].arguments.codeLength, code.length);
+    assert.match(entry.arguments.steps[0].arguments.codeSha256, /^[a-f0-9]{64}$/);
+  }
+});
 
 test('a batch runs its steps in one script and stops at the first failure', async () => {
   const operation = await buildOperation('coreldraw_batch', { steps: [js('return 1;'), js("throw new Error('boom');"), js('return 3;')] });

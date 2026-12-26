@@ -11,6 +11,15 @@ import { randomUUID } from 'node:crypto';
 
 export const defaultHelper = fileURLToPath(new URL('../native/coreldraw-bridge', import.meta.url));
 
+function reportCleanup(onWarning, warning) {
+  try {
+    if (onWarning) onWarning(warning);
+    else process.stderr.write('CorelDRAW cleanup warning: ' + JSON.stringify(warning) + '\n');
+  } catch {
+    // Warning delivery cannot turn a confirmed edit into a failed request.
+  }
+}
+
 export function wrapScript(code, prefix) {
   return `(function () {\n  var envelope;\n  try {\n    var value = (function () {\n${code}\n    })();\n    envelope = {ok: true, result: value === undefined ? null : value};\n    var encoded = JSON.stringify(envelope);\n  } catch (error) {\n    var encoded = JSON.stringify({ok: false, error: String(error && error.message || error)});\n  }\n  alert(${JSON.stringify(prefix)} + encoded);\n})();\n`;
 }
@@ -213,7 +222,7 @@ export class CorelBridge {
     return next;
   }
 
-  async invoke(args, signal, execution = false, timeoutSeconds = this.timeoutSeconds) {
+  async invoke(args, signal, execution = false, timeoutSeconds = this.timeoutSeconds, onWarning) {
     if (signal?.aborted) throw new Error('Request cancelled before execution');
     return new Promise((resolve, reject) => {
       execFile(this.helper, args, { encoding: 'utf8', maxBuffer: 1024 * 1024,
@@ -234,6 +243,13 @@ export class CorelBridge {
         try { response = JSON.parse(stdout); }
         catch { reject(new Error(`Native helper returned invalid JSON${stderr?.trim() ? ': ' + stderr.trim().slice(0, 2000) : ''}`)); return; }
         if (!response || typeof response !== 'object' || Array.isArray(response) || typeof response.ok !== 'boolean') { reject(new Error('Native helper returned an invalid response envelope')); return; }
+        if (execution && typeof response.cleanupError === 'string') {
+          reportCleanup(onWarning, {
+            cleanupError: response.cleanupError,
+            executionConfirmed: response.executionConfirmed === true,
+            recoveryRequired: response.recoveryRequired !== false,
+          });
+        }
         if (!response.ok) { reject(new Error(String(response.error || 'CorelDRAW operation failed'))); return; }
         if (error) { reject(new Error(`Native helper exited unsuccessfully: ${error.message}`)); return; }
         resolve(response);
@@ -258,7 +274,7 @@ export class CorelBridge {
     });
   }
 
-  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, imageColor, preview = false, onProgress, timeoutSeconds } = {}) {
+  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, imageColor, preview = false, onProgress, onWarning, timeoutSeconds } = {}) {
     // Slow operations may ask for more time than the configured default, never past the 120 s helper limit.
     const seconds = Math.min(120, Math.max(this.timeoutSeconds, Number.isFinite(timeoutSeconds) ? timeoutSeconds : 0));
     const report = message => { try { onProgress?.(message); } catch {} };
@@ -282,12 +298,13 @@ export class CorelBridge {
       const prefix = `CORELDRAW_MCP_${randomUUID()}:`;
       const path = join(dir, `request-${randomUUID()}.js`);
       let exportDir;
+      let response;
       try {
         if (exportPath) exportDir = await mkdtemp(join(dirname(exportPath), '.coreldraw-export-'));
         const stagedPath = exportDir && join(exportDir, `output.${format}`);
         const script = stagedPath ? `var __corelOutputPath = ${JSON.stringify(stagedPath)};\n${code}` : code;
         await writeFile(path, wrapScript(script, prefix), { mode: 0o600 });
-        const response = await this.invoke(['run', this.bundleId, path, prefix, String(seconds)], signal, true, seconds);
+        response = await this.invoke(['run', this.bundleId, path, prefix, String(seconds)], signal, true, seconds, onWarning);
         // The helper reports elapsed milliseconds per phase; CORELDRAW_TIMING=1 logs them.
         if (process.env.CORELDRAW_TIMING === '1' && Array.isArray(response.timings)) {
           process.stderr.write(`CorelDRAW bridge timings: ${response.timings.map(t => `${t.phase} ${t.ms}ms`).join(', ')}\n`);
@@ -302,8 +319,18 @@ export class CorelBridge {
         }
         return response.result ?? null;
       } finally {
-        if (exportDir) await rm(exportDir, { recursive: true, force: true });
-        await rm(dir, { recursive: true, force: true });
+        // A cleanup error must not mask the primary exception or a published file.
+        for (const directory of [exportDir, dir]) {
+          if (!directory) continue;
+          try { await rm(directory, { recursive: true, force: true }); }
+          catch (error) {
+            reportCleanup(onWarning, {
+              cleanupError: `Temporary directory cleanup failed for ${directory}: ${error.message}`,
+              executionConfirmed: response?.ok === true,
+              recoveryRequired: response?.recoveryRequired === true,
+            });
+          }
+        }
       }
     });
   }

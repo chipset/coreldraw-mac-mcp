@@ -36,7 +36,7 @@ are not hardware-verified.** Start with a pen and scrap media before production.
 | Weed box | `--weed-margin MM` | Cuts a rectangle this far outside the artwork. It must stay clear of the marks: at most gap − mark length − half the mark thickness − 6 mm, which is 3.75 mm with the defaults. Use a larger `--gap` for a wider margin. |
 | Weed lines | `--weed-lines` | Also cuts straight lines through gaps of at least 1 mm that run the full width or height between designs, from weed-box edge to edge. Staggered layouts get lines only where such a gap exists. Requires a weed box. |
 
-Weeding is always cut after every design, so the sheet stays in one piece while the designs are cut.
+Weeding runs after the designs. The planner checks each candidate line against both the cut geometry and the measured printable objects, allowing 0.5 mm clearance on each side. Re-prepare older jobs that contain gutter cuts without printable bounds. Flatten effects that prevent measurement before preparing a new job. Nearest-path order and pen-up travel use the actual lift point after overcut and rounding to the selected device step.
 
 The app preview shows sheet proportions, marks and cut paths, not print artwork. Weeding appears as a dashed blue outline.
 If the new page exists but saving the job fails, the error identifies a recovered
@@ -127,15 +127,18 @@ For example, use 210 and 297 for A4. `inspect` returns the job SHA-256 and nomin
 mark distances. The `programSha256` reported by `plan-gpgl` matches
 `export-gpgl` and `send` at the same panel step. Inspect again after any job
 change. All three send flags remain required operator checks.
-`--timeout` (50–30000 ms, default 5000) limits only the TCP connection. Once
-bytes are dispatched, a send fails only if the cutter accepts no bytes for
-`--stall-timeout` (1000–600000 ms, default 60000), so long jobs are not cut off
-while the cutter works through its buffer.
+`--timeout` (50–30000 ms, default 5000) bounds hostname lookup and TCP connection
+separately. After dispatch, `--stall-timeout` (1000–600000 ms, default 60000)
+limits the wait between completed socket writes. The Mac sender also uses this
+progress-based deadline for sends. A write confirms local socket progress only.
 
 ## Interrupted-send recovery
 
-An uncertain dispatch retains a local record and blocks another send to that
-host/port. Inspect the physical cutter and manually clear its pending job buffer
+An uncertain dispatch retains a local record. The sender locks the normalized
+IP address and port and connects to that address. Equivalent IPv6 spellings
+and IPv4-mapped addresses share the same record. A legacy hostname record
+without a known address can block other sends on that port until it is
+recovered using the original hostname. Inspect the physical cutter and manually clear its pending job buffer
 before using the app's **Interrupted send recovery**, or:
 
 ```sh

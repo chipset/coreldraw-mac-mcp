@@ -10,7 +10,8 @@ function captureArguments(args = {}) {
   if (typeof cutLayer !== 'string' || !cutLayer.length || cutLayer.length > 255 || cutLayer === MARK_LAYER) throw new Error('Invalid cut layer name');
   if (typeof toleranceMm !== 'number' || !Number.isFinite(toleranceMm) || toleranceMm < 0.001 || toleranceMm > 0.1) throw new Error('Curve tolerance must be 0.001–0.1 mm');
   if (args.document !== undefined && (typeof args.document !== 'string' || !args.document.length || args.document.length > 4096)) throw new Error('Invalid document selector');
-  return { ...(args.document === undefined ? {} : { document: args.document }), cutLayer, toleranceMm };
+  return { ...(args.document === undefined ? {} : { document: args.document }), cutLayer, toleranceMm,
+    measurePrint: args.weedLines === true || args.weedMarginMm !== undefined };
 }
 
 // This function is serialized into the Corel host; it deliberately has no Node dependencies.
@@ -30,6 +31,24 @@ function nativeCapture(doc, args) {
   function point(x, y) { return {x:finite(x, 'curve x') * mm, y:finite(y, 'curve y') * mm}; }
   function bounds(s) { return {x:finite(s.LeftX,'left bound')*mm,y:finite(s.BottomY,'bottom bound')*mm,width:finite(s.SizeWidth,'width')*mm,height:finite(s.SizeHeight,'height')*mm}; }
   function validBounds(b) { if (b.width < 0 || b.height < 0 || Math.abs(b.x)>1e6 || Math.abs(b.y)>1e6 || b.width>1e6 || b.height>1e6) fail('Object bounds exceed safety limit'); return b; }
+  function printableBounds(shape, geometry) {
+    var measured;
+    try { measured = shape.GetBoundingBox(true); } catch (_) { /* By-reference bounds may be unavailable on Mac. */ }
+    if (measured && [measured.x, measured.y, measured.Width, measured.Height].every(function(v) {
+      return typeof v === 'number' && isFinite(v);
+    })) {
+      var painted = validBounds({x: measured.x * mm, y: measured.y * mm,
+        width: measured.Width * mm, height: measured.Height * mm});
+      if (painted.width > 0 && painted.height > 0 &&
+          painted.x <= geometry.x + 1e-7 && painted.y <= geometry.y + 1e-7 &&
+          painted.x + painted.width >= geometry.x + geometry.width - 1e-7 &&
+          painted.y + painted.height >= geometry.y + geometry.height - 1e-7) return painted;
+    }
+    // An unstroked leaf without effects has no outline beyond its geometric bounds.
+    if (shape.Type !== 7 && read(read(shape, 'Outline'), 'Type') === 0 &&
+        geometry.width > 0 && geometry.height > 0) return geometry;
+    fail('Cannot verify printable bounds for weeding; flatten the artwork or disable weeding');
+  }
   function same(a,b) { return Math.abs(a.x-b.x)<=1e-8 && Math.abs(a.y-b.y)<=1e-8; }
   function middle(a,b) { return {x:(a.x+b.x)/2,y:(a.y+b.y)/2}; }
   function distance(p,a,b) { var dx=b.x-a.x,dy=b.y-a.y,d=dx*dx+dy*dy,t=d?Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/d)):0; return Math.sqrt(Math.pow(p.x-a.x-t*dx,2)+Math.pow(p.y-a.y-t*dy,2)); }
@@ -103,7 +122,23 @@ function nativeCapture(doc, args) {
         }
       }
     }
+    if (!isCut && args.measurePrint && count(read(s,'Effects'), 100, 'Printable effects') !== 0) {
+      fail('Flatten printable effects before preparing weeding cuts');
+    }
     return {id:id,boundsMm:b};
+  }
+  var printableBoundsMm = [];
+  if (args.measurePrint) {
+    var master = read(doc, 'MasterPage');
+    if (master) {
+      var masters = master.Layers, masterCount = count(masters, 1000, 'Master layers');
+      for (var m = 1; m <= masterCount; m++) {
+        var masterLayer = masters.Item(m);
+        if (flag(masterLayer, 'Printable') && count(masterLayer.Shapes, 3000, 'Master shapes')) {
+          fail('Printable master-page objects prevent safe weed clearance');
+        }
+      }
+    }
   }
   var layerCount=count(page.Layers,1000,'Layer count'),found=0,printObjects=0,names={},left=Infinity,bottom=Infinity,right=-Infinity,top=-Infinity;
   for(var li=1;li<=layerCount;li++)if(String(page.Layers.Item(li).Name)===args.cutLayer)found++;
@@ -115,7 +150,11 @@ function nativeCapture(doc, args) {
     if(name.length>255||name==='Graphtec Type 2 Marks'||names[name])fail('Included layer names must be unique and not use the Graphtec marks name');names[name]=true;
     var entry={index:li,name:name,printable:printable,visible:visible,editable:editable,isCut:isCut,objects:[]};
     for(var si=1;si<=n;si++){
-      var object=inspect(layer.Shapes.Item(si),isCut,0),b=object.boundsMm;entry.objects.push(object);
+      var root=layer.Shapes.Item(si),object=inspect(root,isCut,0),b=object.boundsMm;entry.objects.push(object);
+      if(!isCut && args.measurePrint) {
+        b = printableBounds(root, b);
+        printableBoundsMm.push(b);
+      }
       if(!isCut)printObjects++;left=Math.min(left,b.x);bottom=Math.min(bottom,b.y);right=Math.max(right,b.x+b.width);top=Math.max(top,b.y+b.height);
     }layers.push(entry);
   }
@@ -123,6 +162,7 @@ function nativeCapture(doc, args) {
   if(!printObjects)fail('No printable artwork found on source page');
   var full=String(doc.FullFileName||''),source={documentId:full?'path:'+full:'name:'+String(doc.Name||''),pageIndex:pageIndex,pageCount:pageCount,unit:doc.Unit,unitsPerMm:1/mm,pageBoundsMm:validBounds(bounds(page))};
   var result={boundsMm:{x:left,y:bottom,width:right-left,height:top-bottom},paths:paths,source:source,layers:layers,cutLayer:args.cutLayer,toleranceMm:tolerance};
+  if (args.measurePrint) result.printableBoundsMm = printableBoundsMm;
   var serialized=JSON.stringify([result,raw]),h1=2166136261,h2=5381;
   if(bytes(serialized)>196608)fail('Native capture exceeds 192 KiB byte budget');
   for(var hi=0;hi<serialized.length;hi++){h1=Math.imul(h1^serialized.charCodeAt(hi),16777619);h2=Math.imul(h2,33)^serialized.charCodeAt(hi);}
@@ -139,7 +179,8 @@ export function buildApplyOperation(capture, job) {
   // prepareCorel validates the complete shared schema. Builders also bound their
   // serialized payload so host fixtures cannot accidentally dispatch huge scripts.
   if (Buffer.byteLength(JSON.stringify({capture,job}),'utf8') > MAX_NATIVE_BYTES) throw new Error('Corel apply payload exceeds native byte budget');
-  const args = { ...captureArguments({document:capture.source.documentId,cutLayer:capture.cutLayer,toleranceMm:capture.toleranceMm}), capture,job };
+  const args = { ...captureArguments({document:capture.source.documentId,cutLayer:capture.cutLayer,toleranceMm:capture.toleranceMm}),
+    measurePrint: Array.isArray(capture.printableBoundsMm), capture, job };
   return {args,mutates:true,label:'Graphtec print and cut page',body:`
 var expected=args.capture,job=args.job;
 var current=(${nativeCapture.toString()})(doc,args);
@@ -189,23 +230,28 @@ for(var l=0;l<expected.layers.length;l++)for(var i=0;i<expected.layers[l].object
 return {documentId:expected.source.documentId,sourcePageIndex:expected.source.pageIndex,pageIndex:before+1,pageCount:doc.Pages.Count,unit:doc.Unit,copyCount:copyCount,copiedIds:copiedIds,cutLayer:expected.cutLayer,markLayer:'Graphtec Type 2 Marks',marks:4};`};
 }
 
-export async function captureCorel(bridge, args = {}, { signal, onProgress } = {}) {
+export async function captureCorel(bridge, args = {}, { signal, onProgress, onWarning } = {}) {
   signal?.throwIfAborted();
   const operation = buildCaptureOperation(args);
   onProgress?.('Reading source artwork and cut paths');
-  const capture = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress });
+  const capture = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress, onWarning });
   if (Buffer.byteLength(JSON.stringify(capture),'utf8') > MAX_NATIVE_BYTES) throw new Error('Native Corel capture exceeds byte budget');
   return capture;
 }
 
-export async function prepareCorel(bridge, args = {}, { signal, onProgress } = {}) {
-  const capture = await captureCorel(bridge,args,{ signal, onProgress });
+export async function prepareCorel(bridge, args = {}, { signal, onProgress, onWarning } = {}) {
+  let recoveryRequired = false;
+  const capture = await captureCorel(bridge, args, { signal, onProgress, onWarning(warning) {
+    if (warning.recoveryRequired) recoveryRequired = true;
+    onWarning?.(warning);
+  } });
+  if (recoveryRequired) throw new Error('Bridge recovery required after source capture. No print page was created.');
   signal?.throwIfAborted();
   const options = Object.fromEntries(['sheetWidthMm','sheetHeightMm','lengthMm','thicknessMm','gapMm','name','cutOrder','overcutMm','weedMarginMm','weedLines'].filter(key => args[key] !== undefined).map(key => [key,args[key]]));
   const job = validateJob(createJob(capture,options));
   const operation = buildApplyOperation(capture,job);
   signal?.throwIfAborted();
   onProgress?.('Creating the print-and-cut page');
-  const native = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress });
+  const native = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress, onWarning });
   return {job,native};
 }

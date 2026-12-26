@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { inflateSync } from 'node:zlib';
+import { verifySpotPDF } from './pdf-spot.mjs';
 import { defineTool } from './tool-schema.mjs';
 import { documentProperty } from './document.mjs';
 import { buildFileOperation } from './files.mjs';
@@ -26,7 +26,7 @@ export const cutContourTools = [
     widthMm: { type: 'number', minimum: 0.01, maximum: 2, description: 'Outline width. Defaults to 0.1 mm.' },
     keepFill: { type: 'boolean', description: 'Keep existing fills. By default fills are removed so only the line is cut.' },
   }, ['document'], { destructive: false }),
-  defineTool(exportName, 'Export a NEW PDF for a print-and-cut RIP with spot colors kept as spot colors and overprints preserved, then check that the file really contains the cut spot color (CutContour by default). Run coreldraw_mark_cut_contour first. Exports the current page unless pageRange is given.', {
+  defineTool(exportName, 'Export a NEW PDF for a print-and-cut RIP with spot colors and overprints preserved. Check each exported page for a painted stroke in the named Separation (CutContour by default). An inconclusive check reports a failed status with the saved PDF path. Run coreldraw_mark_cut_contour on a printable layer first. Exports the current page unless pageRange is given.', {
     document: documentProperty,
     path: { type: 'string', minLength: 1, maxLength: 4096, description: 'New absolute .pdf path.' },
     spotName,
@@ -82,18 +82,7 @@ const markBody = `
 function value(read){try{var v=read();return v===undefined?null:v;}catch(e){return null;}}
 var mm=host.ConvertUnits(1,3,doc.Unit);
 if(!(mm>0))throw new Error('CorelDRAW could not convert millimeters to document units');
-var palettes=host.Palettes,palette=null;
-for(var i=1;i<=palettes.Count;i++){var p=palettes.Item(i);if(String(value(function(){return p.FileName;})||'')===args.palettePath)palette=p;}
-if(!palette){
-  try{palette=palettes.Open(args.palettePath);}catch(e){throw new Error('CorelDRAW could not open the generated spot palette: '+String(e.message||e));}
-}
-if(!palette)throw new Error('CorelDRAW did not open the generated spot palette '+args.palettePath);
-var identifier=String(palette.Identifier||'');
-var ink=host.CreateRGBColor(0,0,0);
-try{ink.SpotAssignByName(identifier,args.spotName,100);}
-catch(e){throw new Error('CorelDRAW did not accept the '+args.spotName+' spot color: '+String(e.message||e));}
-function isInk(c){return !!c&&!!value(function(){return c.IsSpot;})&&String(value(function(){return c.SpotColorName;})||'')===args.spotName;}
-if(!isInk(ink))throw new Error('CorelDRAW did not create a '+args.spotName+' spot color from the generated palette');
+function enabled(flag){return flag===true||flag===1||flag===-1;}
 var targets=[];
 function collect(shapes,depth){
   if(depth>30)throw new Error('Shape nesting exceeds safety bound');
@@ -113,7 +102,24 @@ else{
 }
 if(!targets.length)throw new Error('No cut shapes were found');
 // Check every target before changing any, so a refusal leaves the drawing as it was.
-for(var v=0;v<targets.length;v++)if(targets[v].Type===5||targets[v].Type===6)throw new Error('Shape '+targets[v].StaticID+' is a bitmap or text; cut lines must be curves or simple shapes. Nothing was changed.');
+for(var v=0;v<targets.length;v++){
+  var target=targets[v], layer=target.Layer;
+  if(target.Type===5||target.Type===6)throw new Error('Shape '+target.StaticID+' is a bitmap or text; cut lines must be curves or simple shapes. Nothing was changed.');
+  if(!layer||!enabled(layer.Printable)||!enabled(layer.Visible))
+    throw new Error('Shape '+target.StaticID+' requires a printable, visible layer. Copy cutter-only artwork to a separate RIP layer before marking.');
+}
+var palettes=host.Palettes,palette=null;
+for(var i=1;i<=palettes.Count;i++){var p=palettes.Item(i);if(String(value(function(){return p.FileName;})||'')===args.palettePath)palette=p;}
+if(!palette){
+  try{palette=palettes.Open(args.palettePath);}catch(e){throw new Error('CorelDRAW could not open the generated spot palette: '+String(e.message||e));}
+}
+if(!palette)throw new Error('CorelDRAW did not open the generated spot palette '+args.palettePath);
+var identifier=String(palette.Identifier||'');
+var ink=host.CreateRGBColor(0,0,0);
+try{ink.SpotAssignByName(identifier,args.spotName,100);}
+catch(e){throw new Error('CorelDRAW did not accept the '+args.spotName+' spot color: '+String(e.message||e));}
+function isInk(c){return !!c&&enabled(c.IsSpot)&&c.SpotColorName===args.spotName&&c.Tint===100;}
+if(!isInk(ink))throw new Error('CorelDRAW did not create a '+args.spotName+' spot color from the generated palette');
 var width=args.widthMm*mm,marked=[],failed=[];
 for(var n=0;n<targets.length;n++){
   var shape=targets[n];
@@ -122,53 +128,14 @@ for(var n=0;n<targets.length;n++){
   shape.Outline.Width=width;
   shape.Outline.Color=ink;
   var overprint=value(function(){shape.OverprintOutline=true;return shape.OverprintOutline;});
-  var ok=isInk(value(function(){return shape.Outline.Color;}))&&Math.abs(shape.Outline.Width-width)<=width/100+1e-9;
+  var ok=enabled(overprint)&&(args.keepFill||shape.Fill.Type===0)&&shape.Outline.Type>0&&
+    isInk(value(function(){return shape.Outline.Color;}))&&Math.abs(shape.Outline.Width-width)<=width/100+1e-9;
   if(!ok)failed.push(shape.StaticID);
-  marked.push({shapeId:shape.StaticID,overprint:overprint===true});
+  marked.push({shapeId:shape.StaticID,overprint:enabled(overprint)});
 }
-if(failed.length)throw new Error('Shapes '+JSON.stringify(failed)+' did not take the '+args.spotName+' outline');
+if(failed.length)throw new Error('Could not verify the '+args.spotName+' outline, overprint or fill on shapes '+JSON.stringify(failed));
 return {document:describeDocument(doc),spotName:args.spotName,paletteIdentifier:identifier,palettePath:args.palettePath,
   widthMm:args.widthMm,shapes:marked,count:marked.length,overprintAll:marked.every(function(m){return m.overprint;})};`;
-
-// PDF names escape characters outside the regular set as #xx.
-export function pdfName(name) {
-  return '/' + [...Buffer.from(name, 'utf8')].map(byte => {
-    const c = String.fromCharCode(byte);
-    return byte > 0x20 && byte < 0x7f && !'#()<>[]{}/%'.includes(c) ? c : '#' + byte.toString(16).padStart(2, '0');
-  }).join('');
-}
-
-// Finds a Separation color space with the spot name, in plain objects and in
-// Flate-compressed object streams, where PDF 1.5+ writers often keep resources.
-export function pdfHasSeparation(bytes, name) {
-  const wanted = pdfName(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`/Separation\\s*${wanted}(?![A-Za-z0-9#_.-])`);
-  if (pattern.test(bytes.toString('latin1'))) return true;
-  const text = bytes.toString('latin1');
-  const streams = /stream\r?\n/g;
-  let match, checked = 0;
-  while ((match = streams.exec(text)) && checked < 20000) {
-    const start = match.index + match[0].length, end = text.indexOf('endstream', start);
-    if (end < 0) break;
-    checked++;
-    try {
-      if (pattern.test(inflateSync(bytes.subarray(start, end)).toString('latin1'))) return true;
-    } catch {}
-    streams.lastIndex = end;
-  }
-  return false;
-}
-
-async function confirmSpot(result, name) {
-  const file = await open(result.path, 'r');
-  try {
-    const { size } = await file.stat();
-    if (size > 512 * 1024 * 1024) return { ...result, spotColor: { name, found: null, note: 'PDF is too large to check' } };
-    const found = pdfHasSeparation(await file.readFile(), name);
-    if (!found) throw new Error(`The PDF was written to ${result.path} but has no ${name} spot color. Mark the cut lines with coreldraw_mark_cut_contour on the exported page, then export to a new path.`);
-    return { ...result, spotColor: { name, found: true } };
-  } finally { await file.close(); }
-}
 
 export async function buildCutContourOperation(name, args) {
   if (name === markName) {
@@ -185,5 +152,5 @@ export async function buildCutContourOperation(name, args) {
     ...(args.bleedMm !== undefined ? { bleedMm: args.bleedMm } : {}) };
   const operation = await buildFileOperation('coreldraw_export_file', { document: args.document, path: args.path, format: 'pdf', pdf });
   return { ...operation, args: { document: args.document, path: args.path, format: 'pdf', pdf }, label: 'Export cut contour PDF',
-    finish: result => confirmSpot(result, spot) };
+    finish: result => verifySpotPDF(result, spot) };
 }

@@ -55,14 +55,14 @@ const help = {
   note: 'Manual four-point panel alignment required. TCP delivery is not cutting completion. No automatic optical ARMS scanning.',
 };
 
-export async function runCLI(argv) {
+export async function runCLI(argv, onWarning) {
   const command = argv[0] || 'help';
   const a = parse(argv.slice(1));
   if (command === 'help') return help;
   if (command === 'corel-documents') {
     const bridge = new CorelBridge({ timeoutSeconds: 60 });
     const operation = await buildOperation('coreldraw_list_documents', {});
-    return bridge.run(operation.code, operation);
+    return bridge.run(operation.code, { ...operation, onWarning });
   }
   if (command === 'prepare-corel') {
     const bridge = new CorelBridge({ timeoutSeconds: 90 });
@@ -71,7 +71,7 @@ export async function runCLI(argv) {
       sheetWidthMm: numeric(a, 'sheet-width', 457.2), sheetHeightMm: numeric(a, 'sheet-height', 609.6),
       lengthMm: numeric(a, 'length', 10), thicknessMm: numeric(a, 'thickness', 0.5), gapMm: numeric(a, 'gap', 20),
       name: a.name || 'CorelDRAW print and cut', ...cutOptions(a),
-    });
+    }, { onWarning });
   }
   if (command === 'inspect') return inspectJob(required(a, 'job'));
   if (command === 'calibration') {
@@ -108,13 +108,15 @@ export async function runCLI(argv) {
   });
 }
 
+const warnings = [];
 try {
-  const result = await runCLI(process.argv.slice(2));
-  process.stdout.write(JSON.stringify(result) + '\n');
+  const result = await runCLI(process.argv.slice(2), warning => warnings.push(warning));
+  process.stdout.write(JSON.stringify(warnings.length ? { ...result, warnings } : result) + '\n');
 } catch (error) {
   const message = String(error.message || error);
   process.stdout.write(JSON.stringify({
     error: message, message, mayHaveSent: error.mayHaveSent === true, recoveryRequired: error.recoveryRequired === true,
+    ...(warnings.length ? { warnings } : {}),
     ...(error.preparedPage ? { preparedPage: error.preparedPage, recoveryJobPath: error.recoveryJobPath } : {}),
   }) + '\n');
   process.exitCode = 1;

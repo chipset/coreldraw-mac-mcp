@@ -35,19 +35,19 @@ const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const failure = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const success = (id, result) => send({ jsonrpc: '2.0', id, result });
 
-async function executeOperation(operation, signal, onProgress) {
-  if (operation.graphtec) return prepareJobFile(bridge, operation.graphtec, { signal, onProgress });
+async function executeOperation(operation, options) {
+  if (operation.graphtec) return prepareJobFile(bridge, operation.graphtec, options);
   if (operation.graphtecPreflight) {
     const { path, stepMm } = operation.graphtecPreflight;
     const inspected = await inspectJob(path);
     const { data, ...report } = planJobProgram(inspected, stepMm ?? 0.025);
     return { path: inspected.path, ...report };
   }
-  if (operation.status) return bridge.status(signal);
-  if (operation.recovery) return bridge.recover(signal);
-  if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, { signal, onProgress });
+  if (operation.status) return bridge.status(options.signal);
+  if (operation.recovery) return bridge.recover(options.signal);
+  if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, options);
   if (operation.local) return operation.local();
-  const result = await bridge.run(operation.code, { ...operation, signal, onProgress });
+  const result = await bridge.run(operation.code, { ...operation, ...options });
   // Some tools refine the native result with local checks, such as macOS font lookup.
   return operation.finish ? operation.finish(result) : result;
 }
@@ -124,10 +124,16 @@ async function dispatch(message) {
   const progress = progressReporter(params._meta?.progressToken);
   const startedAt = Date.now();
   let operation;
+  const warnings = [];
+  function respond(content, isError) {
+    if (warnings.length) content.push({ type: 'text', text: JSON.stringify({ warnings }) });
+    success(id, { content, isError });
+  }
   try {
     operation = await buildOperation(params.name, args);
-    const result = await executeOperation(operation, controller.signal, progress.report);
-    if (logged) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, result }));
+    const result = await executeOperation(operation, {
+      signal: controller.signal, onProgress: progress.report, onWarning: warning => warnings.push(warning),
+    });
     const content = [{ type: 'text', text: JSON.stringify(result) }];
     if (operation.preview && result.previewPath) {
       const file = await open(result.previewPath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -139,11 +145,12 @@ async function dispatch(message) {
         content.push({ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' });
       } finally { await file.close(); }
     }
-    success(id, { content, isError: result?.partial === true || result?.status === 'failed' });
+    if (logged) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, result, warnings }));
+    respond(content, result?.partial === true || result?.status === 'failed');
   } catch (error) {
     // Requests rejected while building never reached CorelDRAW, so only log dispatched ones.
-    if (logged && operation) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, error }));
-    success(id, { content: [{ type: 'text', text: String(error.message || error) }], isError: true });
+    if (logged && operation) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, error, warnings }));
+    respond([{ type: 'text', text: String(error.message || error) }], true);
   } finally { progress.stop(); requests.delete(id); }
 }
 

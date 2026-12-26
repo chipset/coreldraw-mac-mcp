@@ -2,7 +2,7 @@ import net from 'node:net';
 
 const chunkBytes = 16 * 1024;
 
-function target(options) {
+export function validateTarget(options) {
   const { host, port = 9100, timeoutMs = 5000, stallTimeoutMs = 60000 } = options;
   const hostname = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
   if (typeof host !== 'string' || host.length > 253 || host !== host.trim() || (!net.isIP(host) && !hostname.test(host))) {
@@ -16,7 +16,7 @@ function target(options) {
 
 // Without data this is a reachability probe that sends zero bytes.
 function transfer(options, data) {
-  const { host, port, timeoutMs, stallTimeoutMs } = target(options);
+  const { host, port, timeoutMs, stallTimeoutMs } = validateTarget(options);
   const signal = options.signal;
   if (signal?.aborted) return Promise.reject(new Error('Cancelled before connection; no job was sent'));
   return new Promise((resolve, reject) => {
@@ -43,26 +43,34 @@ function transfer(options, data) {
       ? 'Cancelled after dispatch; some or all bytes may have reached the cutter. Inspect it before another send.'
       : 'Cancelled before dispatch; no job was sent'));
     let timer = setTimeout(() => finish(new Error('Connection timed out before dispatch; no job was sent')), timeoutMs);
-    // Cutters accept bytes only as fast as they cut, so after connecting time out on stalled progress, not total duration.
+    // A slow receiver can exert backpressure. A completed chunk is local write progress.
     const progress = () => {
+      if (settled) return;
       clearTimeout(timer);
-      timer = setTimeout(() => finish(new Error(`Send stalled after dispatch: no bytes accepted for ${stallTimeoutMs} ms; delivery is uncertain. Inspect the cutter before another send.`)), stallTimeoutMs);
+      timer = setTimeout(() => finish(new Error(`Send stalled after dispatch: no write completed for ${stallTimeoutMs} ms; delivery is uncertain. Inspect the cutter before another send.`)), stallTimeoutMs);
     };
     signal?.addEventListener('abort', cancel, { once: true });
-    socket.once('error', error => finish(new Error('Connection failed: ' + error.message
-      + (mayHaveSent ? '; delivery may be partial. Inspect the cutter before another send.' : ''))));
+    const failed = error => finish(new Error('Connection failed: ' + error.message
+      + (mayHaveSent ? '; delivery may be partial. Inspect the cutter before another send.' : '')));
+    const ended = error => error ? failed(error) : finish();
+    socket.once('error', failed);
     socket.once('connect', () => {
+      if (settled) return;
       if (signal?.aborted) { cancel(); return; }
       socket.setNoDelay(true);
-      if (!data) { socket.end(() => finish()); return; }
+      if (!data) { socket.end(ended); return; }
       mayHaveSent = true;
       progress();
       let offset = 0;
       const next = () => {
         if (settled) return;
-        if (offset >= data.length) { socket.end(() => finish()); return; }
+        if (offset >= data.length) { socket.end(ended); return; }
         const chunk = data.subarray(offset, offset += chunkBytes);
-        socket.write(chunk, error => { if (!error) { progress(); next(); } });
+        socket.write(chunk, error => {
+          if (error) { failed(error); return; }
+          progress();
+          next();
+        });
       };
       next();
     });

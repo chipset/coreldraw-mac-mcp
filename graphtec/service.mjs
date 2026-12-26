@@ -1,4 +1,4 @@
-import { open, lstat, mkdtemp, mkdir, link, unlink, rm } from 'node:fs/promises';
+import { open, readdir, mkdtemp, mkdir, link, unlink, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import net from 'node:net';
@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { validateJob, encodeGPGL } from './job.mjs';
-import { sendBytes } from './transport.mjs';
+import { sendBytes, validateTarget } from './transport.mjs';
 import { assertNewOutput } from '../src/output-path.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -94,51 +94,139 @@ export function planJobProgram(inspected, stepMm) {
 
 const defaultStateDir = () => process.env.GRAPHTEC_SENDER_STATE_DIR || join(homedir(), 'Library/Caches/GraphtecSender');
 
-// Lock on the resolved address so a hostname and its IP share one in-flight record.
-// Records written before address resolution were keyed on the host as typed; keep
-// honoring those so an upgrade cannot bypass an uncertain earlier send.
-async function sendTarget({ host, port = 9100, stateDir = defaultStateDir() }) {
+function canonicalAddress(address) {
+  if (typeof address !== 'string') return null;
+  if (net.isIPv4(address)) return address;
+  if (!net.isIPv6(address)) return null;
+  // Keep the interface on link-local addresses. SocketAddress omits the zone.
+  const [ip, zone] = address.split('%');
+  const canonical = new net.SocketAddress({ address: ip, family: 'ipv6' }).address;
+  if (canonical.startsWith('::ffff:') && net.isIPv4(canonical.slice(7))) return canonical.slice(7);
+  return zone ? `${canonical}%${zone}` : canonical;
+}
+
+async function resolveAddresses(host, timeoutMs) {
+  const literal = canonicalAddress(host);
+  if (literal) return [literal];
+  let timer;
+  try {
+    const records = await Promise.race([
+      lookup(host, { all: true }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('address lookup timed out')), timeoutMs);
+      }),
+    ]);
+    const addresses = records.map(record => canonicalAddress(record.address));
+    if (!addresses.length || addresses.includes(null)) throw new Error('no usable address');
+    return addresses;
+  } catch (error) {
+    throw new Error(`Cannot resolve cutter host ${host}: ${error.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendTarget(options, recovery = false) {
+  const { host, port, timeoutMs } = validateTarget(options);
+  const stateDir = options.stateDir ?? defaultStateDir();
   if (typeof stateDir !== 'string' || !stateDir.startsWith('/')) throw new Error('Send state directory must be absolute');
-  let address = host;
-  if (typeof host === 'string' && !net.isIP(host)) {
-    try { address = (await lookup(host)).address; }
-    catch (error) { throw new Error(`Cannot resolve cutter host ${host}: ${error.message}`); }
+  let addresses, lookupError;
+  try { addresses = await resolveAddresses(host, timeoutMs); }
+  catch (error) {
+    // Recovery of a pre-upgrade, hostname-keyed record can work offline.
+    if (!recovery) throw error;
+    addresses = [];
+    lookupError = error;
   }
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   const statePath = key => join(stateDir, hash(JSON.stringify([key, port])) + '.send.json');
-  const primary = statePath(address);
+  const address = addresses[0];
+  const primary = address ? statePath(address) : null;
   const legacy = statePath(host);
-  return { address, port, primary, paths: primary === legacy ? [primary] : [primary, legacy] };
+  return { stateDir, host, port, address, addresses, primary, legacy, lookupError };
 }
 
 export async function sendStatePath(options) {
   return (await sendTarget(options)).primary;
 }
 
-async function exists(path) {
-  try { await lstat(path); return true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+// Serialize the brief record scan/claim and scan/recovery transactions. Never
+// unlink the Darwin lock inode: the kernel releases O_EXLOCK on exit or crash.
+async function withStateLock(stateDir, action) {
+  const darwin = process.platform === 'darwin';
+  const path = join(stateDir, darwin ? '.send-state.lock' : '.send-state.busy');
+  // Darwin <sys/fcntl.h>: Node does not export O_EXLOCK. Other platforms
+  // use exclusive creation and fail closed if a crash leaves the guard behind.
+  const lockFlag = darwin ? 0x20 : constants.O_EXCL;
+  let guard;
+  try {
+    guard = await open(path, constants.O_CREAT | constants.O_RDWR | constants.O_NONBLOCK | constants.O_NOFOLLOW | lockFlag, 0o600);
+  } catch (error) {
+    if (['EAGAIN', 'EWOULDBLOCK', 'EEXIST'].includes(error.code)) {
+      throw new Error('Send state is busy. Another send or recovery may be in progress.');
+    }
+    throw error;
+  }
+  try {
+    if (!(await guard.stat()).isFile()) throw new Error('Invalid send-state lock file');
+    return await action();
+  } finally {
+    await guard.close();
+    if (!darwin) await unlink(path);
+  }
 }
 
-async function clearRecord(path) {
-  let record, info;
+async function readRecord(path) {
+  let file;
   try {
-    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      info = await file.stat();
-      if (!info.isFile() || info.size > 8192) throw new Error('Invalid send state record');
-      try { record = JSON.parse(await file.readFile('utf8')); }
-      catch {
-        // The sender may still be writing a fresh record.
-        if (Date.now() - info.mtimeMs < 120000) throw new Error('Send state is incomplete or recent; wait 120 seconds before acknowledged recovery');
-        record = {};
-      }
-    } finally {
-      await file.close();
-    }
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if (error.code === 'ENOENT') return false;
+    if (error.code === 'ENOENT') return null;
     throw error;
+  }
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 8192) throw new Error('Invalid send state record');
+    const input = await file.readFile('utf8');
+    let record;
+    try { record = JSON.parse(input); }
+    catch { record = null; }
+    return { path, record, mtimeMs: info.mtimeMs };
+  } finally { await file.close(); }
+}
+
+async function matchingRecords(target, recovering) {
+  const matches = [];
+  for (const file of await readdir(target.stateDir)) {
+    if (!/^[a-f0-9]{64}\.send\.json$/.test(file)) continue;
+    const path = join(target.stateDir, file);
+    const entry = await readRecord(path);
+    if (!entry) continue;
+    const { record } = entry;
+    if (path === target.primary || path === target.legacy) {
+      matches.push(entry);
+      continue;
+    }
+    if (Number.isInteger(record?.port) && record.port !== target.port) continue;
+    const address = canonicalAddress(record?.address ?? record?.host);
+    if (address && (recovering ? target.address === address : target.addresses.includes(address))) {
+      matches.push(entry);
+      continue;
+    }
+    // A DNS lookup today cannot prove which device accepted an old send.
+    // Block on the same port until the operator clears the original record.
+    const oldHost = typeof record?.host === 'string' ? record.host : null;
+    if (!recovering && (!address || oldHost?.toLowerCase() === target.host.toLowerCase())) {
+      const previous = address ?? oldHost ?? path;
+      throw new Error(`Previous uncertain send for ${previous}. Inspect that cutter and recover using its original host and port.`);
+    }
+  }
+  return matches;
+}
+
+async function assertRecoverable({ record, mtimeMs }) {
+  if (!record && Date.now() - mtimeMs < 120000) {
+    throw new Error('Send state is incomplete or recent; wait 120 seconds before acknowledged recovery');
   }
   if (record && Number.isInteger(record.pid) && record.pid > 0) {
     const start = await processStart(record.pid);
@@ -151,15 +239,18 @@ async function clearRecord(path) {
       if (!reused) throw new Error('The sender process is still running; wait for it to finish before recovery');
     }
   }
-  await unlink(path);
-  return true;
 }
 
 export async function clearSendState(options) {
   if (options.acknowledgeUncertain !== true) throw new Error('Acknowledge that the cutter has been inspected and its job buffer cleared before clearing uncertain state');
-  const { paths } = await sendTarget(options);
-  let cleared = false;
-  for (const path of paths) if (await clearRecord(path)) cleared = true;
+  const target = await sendTarget(options, true);
+  const cleared = await withStateLock(target.stateDir, async () => {
+    const entries = await matchingRecords(target, true);
+    if (!entries.length && target.lookupError) throw target.lookupError;
+    for (const entry of entries) await assertRecoverable(entry);
+    for (const { path } of entries) await unlink(path);
+    return entries.length > 0;
+  });
   return cleared
     ? { cleared: true, message: 'Interrupted send record cleared; this does not undo any cutting' }
     : { cleared: false, message: 'No interrupted send record exists' };
@@ -176,13 +267,16 @@ export async function sendJob(options) {
   const encoded = planJobProgram(inspected, options.stepMm ?? 0.025);
   const target = await sendTarget(options);
   const blocked = new Error('A previous in-flight or uncertain send exists for this target. Inspect the cutter before clearing its interrupted-send state.');
-  for (const path of target.paths.slice(1)) if (await exists(path)) throw blocked;
   const record = {
     pid: process.pid, processStartedAt: await processStart(process.pid), status: 'in-flight',
     host: options.host, address: target.address, port: target.port, sha256: inspected.sha256, startedAt: new Date().toISOString(),
   };
-  try { await writeNewFile(target.primary, JSON.stringify(record)); }
-  catch (error) {
+  try {
+    await withStateLock(target.stateDir, async () => {
+      if ((await matchingRecords(target, false)).length) throw blocked;
+      await writeNewFile(target.primary, JSON.stringify(record));
+    });
+  } catch (error) {
     if (error.code === 'EEXIST' || /already exists/.test(error.message)) throw blocked;
     throw error;
   }

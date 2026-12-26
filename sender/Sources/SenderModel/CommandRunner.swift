@@ -4,12 +4,20 @@ import Darwin
 /// Process arguments are passed directly, never through a shell. Output goes to bounded
 /// temporary files to avoid stdout/stderr pipe deadlocks while the UI remains responsive.
 public enum CommandRunner {
-    public static func run(executable: String, arguments: [String], timeout: TimeInterval = 120) async throws -> Data {
+    public static func runCLI(executable: String, script: String, arguments: [String],
+                              timeout: TimeInterval = 120) async throws -> Data {
+        // The send transport owns its connection and stalled-write deadlines.
+        // A wall clock limit here could terminate a job making steady progress.
+        let deadline = arguments.first == "send" ? nil : timeout
+        return try await run(executable: executable, arguments: [script] + arguments, timeout: deadline)
+    }
+
+    public static func run(executable: String, arguments: [String], timeout: TimeInterval? = 120) async throws -> Data {
         try await Task.detached(priority: .userInitiated) {
             try runBlocking(executable: executable, arguments: arguments, timeout: timeout)
         }.value
     }
-    private static func runBlocking(executable: String, arguments: [String], timeout: TimeInterval) throws -> Data {
+    private static func runBlocking(executable: String, arguments: [String], timeout: TimeInterval?) throws -> Data {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("graphtec-command-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: directory) }
@@ -27,10 +35,10 @@ public enum CommandRunner {
             process.standardError = err
             process.standardInput = FileHandle.nullDevice
             try process.run()
-            let deadline = Date().addingTimeInterval(timeout)
+            let deadline = timeout.map { Date().addingTimeInterval($0) }
             var failure: String?
             while process.isRunning {
-                if Date() > deadline { failure = "Command timed out. No retry was attempted." }
+                if let deadline, Date() > deadline { failure = "Command timed out. No retry was attempted." }
                 for file in [stdout, stderr] {
                     if let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber, size.intValue > 4_000_000 { failure = "Command output exceeded the 4 MB limit." }
                 }

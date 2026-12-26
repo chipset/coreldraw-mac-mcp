@@ -7,6 +7,8 @@ const square = (id, x, y, size = 20) => ({ sourceId: id, closed: true,
 // Two-by-two grid of 20 mm designs with 10 mm gutters.
 const grid = { boundsMm: { x: 0, y: 0, width: 50, height: 50 },
   paths: [square('a', 0, 0), square('b', 30, 0), square('c', 0, 30), square('d', 30, 30)],
+  printableBoundsMm: [{ x: 0, y: 0, width: 20, height: 20 }, { x: 30, y: 0, width: 20, height: 20 },
+    { x: 0, y: 30, width: 20, height: 20 }, { x: 30, y: 30, width: 20, height: 20 }],
   source: { documentId: 'name:Grid', pageIndex: 1 } };
 
 function moves(data) {
@@ -41,6 +43,34 @@ test('staggered designs only get lines where a gap runs the full width', () => {
   const { lines } = createJob(staggered, { weedMarginMm: 2, weedLines: true }).cut.weed;
   assert.equal(lines.length, 1);
   assert.equal(lines[0].points[0].y, lines[0].points[1].y);
+});
+
+test('printable artwork and its clearance suppress intersecting weed lines', () => {
+  const options = { weedMarginMm: 2, weedLines: true };
+  for (const banner of [
+    { x: 0, y: 8, width: 50, height: 4 },
+    { x: 22, y: 0, width: 2.9, height: 20 },
+  ]) {
+    const job = createJob({ ...grid, printableBoundsMm: [...grid.printableBoundsMm, banner] }, options);
+    const { lines } = job.cut.weed;
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].points[0].y, lines[0].points[1].y);
+    assert.deepEqual(validateJob(JSON.parse(JSON.stringify(job))), job);
+    job.cut.weed.lines = createJob(grid, options).cut.weed.lines;
+    assert.throws(() => encodeGPGL(job), /weed lines/);
+  }
+});
+
+test('unproven print clearance cannot authorize gutter cuts in new or saved jobs', () => {
+  const options = { weedMarginMm: 2, weedLines: true };
+  const job = createJob(grid, options);
+  delete job.cut.weed.printableBounds;
+  assert.throws(() => encodeGPGL(job), /printable bounds/i);
+  const unmeasured = { ...grid };
+  delete unmeasured.printableBoundsMm;
+  assert.throws(() => createJob(unmeasured, options), /printable bounds/i);
+  assert.doesNotThrow(() => createJob(unmeasured, { weedMarginMm: 2 }));
+  assert.doesNotThrow(() => createJob({ ...unmeasured, paths: [grid.paths[0]] }, options));
 });
 
 test('weed settings are bounded by the registration gap and must be consistent', () => {
@@ -103,6 +133,25 @@ test('nearest ordering cuts the same paths with less pen-up travel', () => {
   const first = moves(nearest.data)[0];
   const sourceFirst = moves(source.data)[0];
   assert.notDeepEqual([first.x, first.y], [sourceFirst.x, sourceFirst.y]);
+});
+
+test('actual quantized overcut endpoints drive both travel distance and nearest ordering', () => {
+  const fixture = { ...grid, boundsMm: { x: 0, y: 0, width: 40, height: 10 },
+    paths: [square('first', 38, 0, 2), square('left', 36, 0, 1), square('above', 39, 4, 1)] };
+  for (const order of ['source', 'nearest']) {
+    const program = encodeGPGL(createJob(fixture, { cutOrder: order, overcutMm: 1.98 }), { stepMm: 0.1 });
+    const commands = moves(program.data);
+    let position = { x: 0, y: 0 }, travel = 0;
+    for (const point of commands) {
+      if (point.pen === 'M') travel += Math.hypot(point.x - position.x, point.y - position.y) * program.stepMm;
+      position = point;
+    }
+    assert.ok(Math.abs(program.penUpTravelMm - travel) < 1e-7);
+    if (order === 'nearest') {
+      const secondStart = commands.filter(point => point.pen === 'M')[2];
+      assert.deepEqual(secondStart, { pen: 'M', x: 240, y: 200 });
+    }
+  }
 });
 
 test('the job preview SVG shows weeding as a dashed outline', () => {

@@ -39,6 +39,7 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
     @Published var job: CutJob?
     @Published var jobURL: URL?
     @Published var sha256 = ""
+    private var cleanupWarnings: [String] = []
     private var node: String { Bundle.main.object(forInfoDictionaryKey: "GraphtecNodePath") as? String ?? ProcessInfo.processInfo.environment["GRAPHTEC_NODE_PATH"] ?? "/opt/homebrew/bin/node" }
     private var cli: String {
         if let override = ProcessInfo.processInfo.environment["GRAPHTEC_CLI_PATH"], !override.isEmpty { return override }
@@ -51,18 +52,25 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
     func resetAcknowledgments() { aligned = false; panelMatched = false; deviceVerified = false }
     private func call(_ arguments: [String]) async throws -> [String: Any] {
         guard FileManager.default.isExecutableFile(atPath: node) else { throw JobError.invalid("Node could not be found at \(node). Rebuild the app with an installed Node 22 or newer.") }
-        let data = try await CommandRunner.run(executable: node, arguments: [cli] + arguments)
+        let data = try await CommandRunner.runCLI(executable: node, script: cli, arguments: arguments)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw JobError.invalid("The command returned an invalid response.") }
+        if let warnings = object["warnings"] as? [[String: Any]] {
+            cleanupWarnings.append(contentsOf: warnings.compactMap { $0["cleanupError"] as? String })
+        }
         if let message = object["message"] as? String, object["error"] != nil { throw JobError.invalid(message) }
         return object
     }
     private func perform(_ message: String, work: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
+        cleanupWarnings.removeAll()
         busy = true; status = message; isError = false
         Task {
             defer { busy = false }
             do { try await work() }
             catch { isError = true; status = error.localizedDescription }
+            if !cleanupWarnings.isEmpty {
+                status += " CorelDRAW cleanup warning. " + cleanupWarnings.joined(separator: " ")
+            }
         }
     }
     func refreshDocuments() {

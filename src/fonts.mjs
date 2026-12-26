@@ -16,7 +16,7 @@ export const fontTools = [
     refresh: { type: 'boolean', description: 'Read the list from CorelDRAW again instead of using the cache.' },
     offset: integer(0, 100000), limit: integer(1, 1000),
   }, [], { readOnly: true }),
-  defineTool(usedName, 'Report every font used by text on the chosen pages of one document, character by character so mixed-font text is covered, and flag fonts that are not installed. Recurses into groups. A missing font means CorelDRAW is showing a substitute and the print will not match the design. Text is read up to 20000 characters per object; longer text is marked incomplete.', {
+  defineTool(usedName, 'Inspect character fonts on selected pages, including groups and PowerClips. The scan covers up to 100 pages and 20000 characters per text object. A truncated scan or unreadable PowerClip returns unknown unless a missing font establishes a failure.', {
     document: documentProperty,
     pages: { type: 'array', items: integer(1, 100000), minItems: 1, maxItems: 100, uniqueItems: true, description: 'Defaults to the active page.' },
     allPages: { type: 'boolean' },
@@ -72,7 +72,7 @@ var pageNumbers=[];
 if(args.allPages){for(var p=1;p<=Math.min(doc.Pages.Count,100);p++)pageNumbers.push(p);}
 else if(args.pages){pageNumbers=args.pages;}
 else pageNumbers=[doc.ActivePage.Index];
-var fonts={},incomplete=[],visited=0,textObjects=0;
+var fonts=Object.create(null),incomplete=[],visited=0,textObjects=0;
 function note(font,page,shape){
   var key=String(font);
   if(!fonts[key])fonts[key]={font:key,pages:{},shapeIds:[]};
@@ -91,12 +91,20 @@ function readText(shape,page){
 }
 function walk(shapes,page,depth){
   if(depth>30)throw new Error('Shape nesting exceeds safety bound');
-  for(var i=1;i<=shapes.Count;i++){
+  var count=shapes.Count;
+  if(typeof count!=='number'||!isFinite(count)||count<0||Math.floor(count)!==count)throw new Error('Shape count unavailable');
+  for(var i=1;i<=count;i++){
     if(++visited>20000)throw new Error('Font scan exceeds 20000 objects');
     var s=shapes.Item(i);
     if(s.Type===6)readText(s,page);
     else if(s.Type===7&&s.Shapes)walk(s.Shapes,page,depth+1);
-    try{var clip=s.PowerClip;if(clip&&clip.Shapes&&clip.Shapes.Count)walk(clip.Shapes,page,depth+1);}catch(e){}
+    try {
+      var clip=s.PowerClip;
+      if(clip===undefined)throw new Error('PowerClip property unavailable');
+      if(clip)walk(clip.Shapes,page,depth+1);
+    } catch(e) {
+      incomplete.push({shapeId:s.StaticID,page:page,reason:'PowerClip contents could not be fully inspected'});
+    }
   }
 }
 for(var j=0;j<pageNumbers.length;j++){
@@ -109,12 +117,17 @@ list.sort(function(a,b){return a.font<b.font?-1:a.font>b.font?1:0;});
 return {document:describeDocument(doc),pages:pageNumbers,textObjects:textObjects,fonts:list,inventory:inventory,
   incomplete:incomplete.slice(0,100),allPagesTruncated:!!args.allPages&&doc.Pages.Count>100};`;
 
+function fontStatus(result, missing) {
+  if (missing.length) return 'fail';
+  return result.incomplete.length || result.allPagesTruncated ? 'unknown' : 'pass';
+}
+
 // Marks each used font as listed by CorelDRAW or not, from a fresh or cached inventory.
 export function markListedFonts({ inventory, ...result }, installed, cachedAt) {
   const listed = new Set(installed.map(font => font.toLowerCase()));
   const fonts = result.fonts.map(font => ({ ...font, installed: listed.has(font.font.toLowerCase()) }));
   const missing = fonts.filter(font => !font.installed).map(font => font.font);
-  return { ...result, fonts, missing, status: missing.length ? 'fail' : result.incomplete.length ? 'unknown' : 'pass',
+  return { ...result, fonts, missing, status: fontStatus(result, missing),
     fontListSource: cachedAt ? `cache from ${cachedAt}` : 'CorelDRAW' };
 }
 
@@ -169,6 +182,5 @@ export async function confirmMissingFonts(result, lookup = macFontLookup) {
   const fonts = result.fonts.map(font => font.installed ? { ...font, installedBy: 'corel' }
     : found[font.font] ? { ...font, installed: true, installedBy: 'macos' } : font);
   const missing = fonts.filter(font => !font.installed).map(font => font.font);
-  const status = missing.length ? 'fail' : result.incomplete.length ? 'unknown' : 'pass';
-  return { ...result, fonts, missing, status };
+  return { ...result, fonts, missing, status: fontStatus(result, missing) };
 }

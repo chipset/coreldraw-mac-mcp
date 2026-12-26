@@ -121,7 +121,7 @@ CorelDRAW's script font list leaves out some installed fonts, such as Courier, w
 
 - `status: "pass"` — every font is installed.
 - `status: "fail"` — the `missing` list names fonts that are not installed. CorelDRAW is showing a substitute, and the print will not match the design. Install the font, or convert that text to curves on a machine that has it.
-- `status: "unknown"` — some text could not be read character by character; see `incomplete`.
+- `status: "unknown"` — the scan was incomplete, the system font check was unavailable, or more than 100 pages were requested. Check `incomplete` and `allPagesTruncated`. Scan remaining pages in explicit groups of up to 100.
 
 To find an installed font name, ask *"Which Helvetica fonts are installed?"*:
 
@@ -163,7 +163,7 @@ Styles let you change a brand color or outline once and have every linked object
    node examples/client.mjs coreldraw_apply_color_style '{"document":"name:Brand","name":"Brand Blue","target":"fill","ids":[14,15]}'
    ```
 
-   Use `"target":"outline"` for outlines. Each shape is checked to show the color, and `linked: true` confirms it follows the style. You can also pick the style by its `index` in the list from step 5.
+   Use `"target":"outline"` for outlines. The tool checks the resulting color and reads back the style name. A `linked` value of `null` means the link could not be confirmed. You can also pick the style by its `index` in the list from step 5.
 
 5. **See what the document has** with `coreldraw_list_styles`. Color styles are listed with their position (`index`), name and color.
 
@@ -183,7 +183,9 @@ node examples/client.mjs coreldraw_batch '{"steps":[
   {"tool":"coreldraw_list_layers","arguments":{"document":"name:Stickers"}}]}'
 ```
 
-The result has one entry per step with its own result or error. The batch stops at the first failing step and marks the rest `skipped`; pass `"stopOnError": false` to run every step anyway. Each editing step is still its own Undo step. Save, export, preview, Graphtec, label, status and recovery tools need their own call and are refused inside a batch.
+The result has one entry per step. By default a thrown error or a partial edit stops the batch and marks later steps `skipped`. Set `"stopOnError": false` to continue through ordinary step errors. Each editing step retains its own Undo group.
+
+The native reply is limited to 256 KiB. If a step exceeds the remaining budget or its result cannot be serialized, the batch marks it `executed: true` and stops even in continue mode. Inspect that step's effects before resuming with the skipped steps. Large inspections are best run separately. File output, Graphtec, label manifests, status and recovery tools require their own calls.
 
 ## CutContour PDFs for print-and-cut RIPs
 
@@ -203,7 +205,7 @@ Roland VersaWorks, Summa GoSign, Mimaki RasterLink and most other print-and-cut 
    node examples/client.mjs coreldraw_export_cut_contour_pdf '{"document":"name:Stickers","path":"/Users/you/Desktop/stickers-rip.pdf"}'
    ```
 
-   The PDF keeps spot colors as spot colors and preserves overprints, with the artwork in CMYK unless you pass `colorMode`. After writing, the server searches the file, including compressed parts, for the spot color and fails if it is missing. It exports the current page; pass `pageRange` for others and `bleedMm` to include bleed.
+   Use a visible, printable layer for RIP cut outlines. Copy any separate nonprinting Graphtec paths to a printable RIP layer for this workflow. The PDF uses CMYK artwork unless you pass `colorMode`. The native helper checks each exported page for a painted stroke using the named separation. A missing stroke fails verification. An inconclusive result (`spotColor.found: null`) includes the saved path and a reason. This check establishes the presence of a stroke. Check its placement and full contour in the RIP. Use `pageRange` to select pages and `bleedMm` to include bleed.
 
 Load the PDF in your RIP and check that it shows the cut path before printing a full sheet. For the Graphtec CE8000 use the Graphtec workflow instead; it cuts from its own job file.
 
@@ -217,7 +219,7 @@ node examples/client.mjs coreldraw_add_bleed '{"document":"name:Stickers","ids":
 
 - For **vector artwork**, the tool traces the artwork's outline, grows it by `bleedMm`, fills it with the edge color and puts it behind the artwork. The edge color is the largest solid fill in the artwork; pass `color` (for example `"#1E88E5"`) to choose it.
 - For **one bitmap**, an enlarged copy of the bitmap goes behind it.
-- With `cutId`, the result reports how far the bleed reaches past that cut line on each side and warns below 0.5 mm. The check uses bounding boxes, so look at concave corners yourself.
+- With `cutId`, the result reports bounding-box margins on four sides and warns below 0.5 mm. A positive `cut.boundsCovered` leaves `cut.covered` at `null` because full coverage depends on the artwork. Check the entire contour, including curves and transparent pixels.
 
 The bleed is one Undo step, named *MCP bleed*. Make the cut line first (for example with `coreldraw_create_exterior_cut`), then add bleed of at least the offset between artwork and cut plus 1 mm.
 
@@ -274,6 +276,6 @@ Clients that support progress show when a call is waiting for an earlier one, wh
 | Requests block after a crash | Quit CorelDRAW and call `coreldraw_recover_bridge` (see the README's recovery section). |
 | A font you just installed shows as missing | The font list is cached for 24 hours. Call `coreldraw_list_fonts` with `"refresh": true`. |
 | `did not create a CutContour spot color` | CorelDRAW could not open the generated palette. Check `~/Library/Application Support/coreldraw-mcp/palettes/`, then open the palette in CorelDRAW's Color Palette Manager to see the error. |
-| `has no CutContour spot color` after export | The exported page has no marked cut lines. Mark them on that page with `coreldraw_mark_cut_contour`, then export to a new path. |
+| `has no painted CutContour spot outline` after export | Check the layer's visibility and printability, mark the paths on the indicated page, then export to a new path. |
 | A batch reports `skipped` steps | An earlier step failed and the batch stopped. Fix that step and send the remaining ones again, or use `"stopOnError": false`. |
 | Calls are slow | Run the server with `CORELDRAW_TIMING=1` to log how long each part of a call took. |

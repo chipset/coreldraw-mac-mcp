@@ -7,6 +7,7 @@ final class CorelAccessibility {
     let deadline: Date
     var runWasPressed = false
     var responseReceived = false
+    private(set) var dismissalError: String?
     let started = Date()
     // Elapsed milliseconds at each bridge phase, returned with the result for profiling.
     var timings: [[String: Any]] = []
@@ -511,7 +512,14 @@ final class CorelAccessibility {
             [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains { self.string(element, $0).hasPrefix(prefix) }
         }
         let dialog = window(of: responseElement) ?? modal()
-        if let dialog, first(in: dialog, where: carriesMarker) != nil, let ok = button("OK", in: dialog) { try press(ok) }
+        if let dialog, first(in: dialog, where: carriesMarker) != nil {
+            if let ok = button("OK", in: dialog) {
+                do { try press(ok) }
+                catch { dismissalError = error.localizedDescription }
+            } else {
+                dismissalError = "Cannot find the OK button on the script response"
+            }
+        }
         mark("dismiss")
         if let error = parseFailure { throw error }
         guard let result = response else { throw BridgeError("No matching script response") }

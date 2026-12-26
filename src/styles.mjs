@@ -29,7 +29,7 @@ export const styleTools = [
     document: documentProperty, name: styleName,
     color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
   }, ['document', 'name', 'color'], { destructive: false }),
-  defineTool(applyColorName, 'Fill or outline shapes on the active page with an existing color style, so they follow the style when it is edited. Pick the style by name, or by its position in coreldraw_list_styles colorStyles (1 is the first). Each shape is checked to show the style color afterwards, and linked reports whether it follows the style.', {
+  defineTool(applyColorName, 'Fill or outline shapes with an existing color style by name or by its one-based position in coreldraw_list_styles. Each target is checked for the requested color. The linked field is null when CorelDRAW cannot establish a style link.', {
     document: documentProperty,
     name: { type: 'string', minLength: 1, maxLength: 200 },
     index: { type: 'integer', minimum: 1, maximum: 500, description: 'Position in the colorStyles list, starting at 1.' },
@@ -57,13 +57,15 @@ function describeStyle(s){
 }
 // On the Mac, Name on a color is a method, not text; keep only real strings.
 function colorName(c){
+  var styleName=value(function(){return c.ColorStyleName;});
+  if(typeof styleName==='string'&&styleName)return styleName;
   var n=value(function(){return c.Name;});
   if(typeof n!=='string')n=value(function(){var called=c.Name(false);return typeof called==='string'?called:null;});
   return n||null;
 }
 function colorHex(c){
-  var hex=value(function(){return String(c.HexValue);})||value(function(){return String(c.Color.HexValue);});
-  return hex?hex.replace(/^#?/,'#').toUpperCase():null;
+  var hex=value(function(){return c.HexValue;})||value(function(){return c.Color.HexValue;});
+  return typeof hex==='string'&&/^#?[0-9a-f]{6}$/i.test(hex)?hex.replace(/^#?/,'#').toUpperCase():null;
 }
 function listColorStyles(){
   var colors=value(function(){return sheet().AllColorStyles;});
@@ -124,7 +126,7 @@ if(args.index!==undefined){
   for(var i=1;i<=n;i++){var c=colors.Item(i);if(colorName(c)===args.name){if(style)throw new Error('More than one color style is named '+args.name);style=c;index=i;}}
   if(!style)throw new Error('No color style named '+args.name+' was found. If coreldraw_list_styles shows names as null, pick the style by index.');
 }
-var want=colorHex(style);
+var want=colorHex(style),styleName=colorName(style);
 if(!want)throw new Error('The color style color could not be read');
 var shapes=[];
 for(var j=0;j<args.ids.length;j++)shapes.push(getShape(args.ids[j]));
@@ -138,9 +140,11 @@ for(var k=0;k<shapes.length;k++){
   }
   var now=args.target==='fill'?value(function(){return shape.Fill.UniformColor;}):value(function(){return shape.Outline.Color;});
   if(colorHex(now)!==want)mismatched.push(shape.StaticID);
-  // A linked color carries the style's palette identifier; editing the style then recolors the shape.
-  var palette=value(function(){return String(now.PaletteIdentifier);}),stylePalette=value(function(){return String(style.PaletteIdentifier);});
-  applied.push({shapeId:shape.StaticID,color:colorHex(now),linked:palette&&stylePalette?palette===stylePalette:null});
+  // Different styles can share a palette and RGB value. CorelDRAW supplies an
+  // empty ColorStyleName for an unlinked color and may omit it on older hosts.
+  var actualStyle=value(function(){return now.ColorStyleName;});
+  var linked=typeof actualStyle==='string'&&styleName?actualStyle===styleName:null;
+  applied.push({shapeId:shape.StaticID,color:colorHex(now),linked:linked});
 }
 if(mismatched.length)throw new Error('Shapes '+JSON.stringify(mismatched)+' do not show the color style color '+want);
 return {document:describeDocument(doc),colorStyle:{index:index,name:colorName(style),color:want},target:args.target,shapes:applied};`;

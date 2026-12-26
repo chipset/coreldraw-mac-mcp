@@ -60,7 +60,7 @@ export const tools = [
       tool: { type: 'string', minLength: 1, maxLength: 100, description: 'A tool name such as coreldraw_create_rectangle.' },
       arguments: { type: 'object', description: 'That tool\'s arguments.' },
     }, required: ['tool'], additionalProperties: false } },
-    stopOnError: { type: 'boolean', description: 'Defaults to true. False runs every step and reports each failure.' },
+    stopOnError: { type: 'boolean', description: 'Defaults to true. False continues after native step failures. The batch always stops when further results cannot be recorded safely.' },
   }, ['steps']),
   makeTool('coreldraw_run_javascript', 'Run trusted local JavaScript inside CorelDRAW with host. code is a function body returning JSON. Full native escape hatch: can modify any document or save paths; structured tool target/undo restrictions do not apply. No automatic retries after timeout.', {
     code: { type: 'string', minLength: 1, maxLength: 100000 },
@@ -157,6 +157,55 @@ export async function buildOperation(name, args = {}) {
 // Operation fields that need their own bridge call or local work around it.
 const unbatchable = ['graphtec', 'graphtecPreflight', 'status', 'recovery', 'objectLabels', 'savePath', 'exportPath', 'preview', 'local'];
 
+// Serialized into the CorelDRAW script. Reserve space for the native response
+// envelope and one final diagnostic if the current step cannot be returned.
+function runBatch(actions, stopOnError) {
+  var steps = [];
+  var remaining = 254 * 1024;
+  function fits(text) {
+    for (var j = 0; j < text.length; j++) {
+      var unit = text.charCodeAt(j);
+      if (unit < 128) remaining--;
+      else if (unit < 2048) remaining -= 2;
+      else if (unit >= 0xd800 && unit <= 0xdbff && j + 1 < text.length &&
+               text.charCodeAt(j + 1) >= 0xdc00 && text.charCodeAt(j + 1) <= 0xdfff) {
+        remaining -= 4;
+        j++;
+      } else remaining -= 3;
+      if (remaining < 0) return false;
+    }
+    remaining--; // Comma between entries.
+    return true;
+  }
+  for (var i = 0; i < actions.length; i++) {
+    var outcome;
+    try {
+      var value = actions[i]();
+      var failed = value && (value.partial === true || value.status === 'failed' || value.status === 'partial');
+      outcome = { ok: !failed, result: value };
+      if (failed) outcome.error = String(value.error || 'Step reported incomplete work');
+    } catch (error) {
+      outcome = { ok: false, error: String(error && error.message || error) };
+    }
+    try {
+      var encoded = JSON.stringify(outcome);
+      if (!fits(encoded)) {
+        steps.push({ ok: false, truncated: true, executed: true,
+          error: 'Step ran but its result exceeded the batch response budget. Inspect the drawing before retrying.' });
+        break;
+      }
+      // Snapshot now so later mutations cannot change a prior step's report.
+      steps.push(JSON.parse(encoded));
+    } catch (error) {
+      steps.push({ ok: false, executed: true,
+        error: 'Step ran but its result could not be serialized. Inspect the drawing before retrying.' });
+      break;
+    }
+    if (!outcome.ok && stopOnError) break;
+  }
+  return { steps: steps };
+}
+
 async function buildBatchOperation({ steps, stopOnError = true }) {
   const operations = [];
   for (const [index, step] of steps.entries()) {
@@ -169,21 +218,27 @@ async function buildBatchOperation({ steps, stopOnError = true }) {
     operations.push(operation);
   }
   // Each step keeps its own function scope, document lookup and Undo group.
-  const code = `var __steps=[],__failed=false;
-${operations.map((operation, index) => `if(!__failed||!${stopOnError}){try{__steps.push({ok:true,result:(function(){
-${operation.code}
-})()});}
-catch(e){__failed=true;__steps.push({ok:false,error:String(e&&e.message||e)});}}`).join('\n')}
-return {steps:__steps};`;
+  const actions = operations.map(operation => `function(){\n${operation.code}\n}`).join(',\n');
+  const code = `return (${runBatch.toString()})([\n${actions}\n], ${stopOnError});`;
   const timeoutSeconds = Math.min(120, Math.max(30, ...operations.map(operation => operation.timeoutSeconds ?? 0)) + 3 * operations.length);
   const finish = async native => {
     const results = [];
     for (const [index, step] of steps.entries()) {
       const outcome = native?.steps?.[index];
       if (!outcome) { results.push({ step: index + 1, tool: step.tool, ok: false, skipped: true }); continue; }
-      if (!outcome.ok) { results.push({ step: index + 1, tool: step.tool, ok: false, error: outcome.error }); continue; }
+      if (!outcome.ok) {
+        results.push({ ...outcome, step: index + 1, tool: step.tool, ok: false });
+        continue;
+      }
       const finisher = operations[index].finish;
-      results.push({ step: index + 1, tool: step.tool, ok: true, result: finisher ? await finisher(outcome.result) : outcome.result ?? null });
+      try {
+        const result = finisher ? await finisher(outcome.result) : outcome.result ?? null;
+        const failed = result?.partial === true || result?.status === 'failed' || result?.status === 'partial';
+        results.push({ step: index + 1, tool: step.tool, ok: !failed, result });
+      } catch (error) {
+        results.push({ step: index + 1, tool: step.tool, ok: false, executed: true,
+          error: 'Result processing failed after execution: ' + error.message });
+      }
     }
     const completed = results.filter(result => result.ok).length;
     return { steps: results, completed, total: steps.length, partial: completed !== steps.length };

@@ -16,7 +16,7 @@ function fixture(unit = 3) {
     const s = { StaticID: next++, Name: 'object', Type: type, LeftX:x, BottomY:y, SizeWidth:w, SizeHeight:h, Layer:layer, Effects: collection([]), ...extra,
       Move(dx,dy) { this.LeftX+=dx; this.BottomY+=dy; },
       CopyToLayer(target) { const c = shape(target,this.Type,this.LeftX,this.BottomY,this.SizeWidth,this.SizeHeight,{Curve:this.Curve,Shapes:this.Shapes}); events.push(['copy',this.StaticID,c.StaticID]); return c; },
-      Fill: { ApplyUniformFill(c) { this.color = c; } }, Outline: { SetNoOutline() { this.none = true; } },
+      Fill: { ApplyUniformFill(c) { this.color = c; } }, Outline: { Type: 0, SetNoOutline() { this.none = true; } },
     }; layer.items.unshift(s); return s;
   }
   function makePage() {
@@ -39,6 +39,53 @@ test('capture extracts closed native cut paths read-only with explicit page iden
   assert.deepEqual(c.boundsMm,{x:10,y:20,width:30,height:40});assert.equal(c.paths.length,1);assert.equal(c.paths[0].closed,true);
   assert.deepEqual(c.paths[0].points,[{x:10,y:20},{x:40,y:20},{x:40,y:60},{x:10,y:60}]);
   assert.equal(c.source.documentId,'name:target');assert.equal(c.source.pageIndex,1);assert.equal(c.layers.length,2);assert.ok(c.fingerprint);assert.deepEqual(f.events,[]);assert.equal(f.doc.Unit,3);
+});
+
+test('weeding captures printable strokes including the paint outside the shape bounds', () => {
+  const f = fixture();
+  f.print.GetBoundingBox = includeOutline => {
+    assert.equal(includeOutline, true);
+    return { x: 9, y: 19, Width: 32, Height: 42 };
+  };
+  const data = run(buildCaptureOperation({ document: 'name:target', weedLines: true }), f);
+  assert.deepEqual(data.printableBoundsMm, [{ x: 9, y: 19, width: 32, height: 42 }]);
+  assert.deepEqual(data.boundsMm, data.printableBoundsMm[0]);
+  assert.deepEqual(data.layers[1].objects[0].boundsMm, { x: 10, y: 20, width: 30, height: 40 });
+  delete f.print.GetBoundingBox;
+  f.print.Outline.Type = 1;
+  assert.throws(() => run(buildCaptureOperation({ document: 'name:target', weedLines: true }), f), /printable bounds/i);
+  assert.equal(f.pages.length, 1);
+});
+
+test('recovery warning on capture reaches the caller and blocks the second native dispatch', async () => {
+  const f = fixture(), calls = [], warnings = [];
+  const warning = { cleanupError: 'idle reset failed', recoveryRequired: true, executionConfirmed: true };
+  const bridge = { async run(code, { onWarning } = {}) {
+    calls.push(code);
+    onWarning?.(warning);
+    return plain(vm.runInNewContext(`(function(){${code}\n})()`, { host: f.host }));
+  } };
+  await assert.rejects(prepareCorel(bridge, { document: 'name:target' }, {
+    onWarning: warning => warnings.push(warning),
+  }), /recovery/i);
+  assert.deepEqual(warnings, [warning]);
+  assert.equal(calls.length, 1);
+  assert.equal(f.pages.length, 1);
+});
+
+test('Corel capture prevents cutting through independent artwork between separate contours', async () => {
+  const f = fixture();
+  f.shape(f.cut, 3, 50, 20, 30, 40, { Curve: { SubPaths: collection([{ Closed: true,
+    Segments: collection([segment([50, 20], [80, 20]), segment([80, 20], [80, 60]),
+      segment([80, 60], [50, 60]), segment([50, 60], [50, 20])]) }]) } });
+  f.shape(f.art, 5, 15, 30, 60, 10);
+  const bridge = { async run(code) {
+    return plain(vm.runInNewContext(`(function(){${code}\n})()`, { host: f.host }));
+  } };
+  const { job } = await prepareCorel(bridge, { document: 'name:target', weedLines: true, weedMarginMm: 2 });
+  assert.equal(job.cut.weed.printableBounds.length, 2);
+  assert.deepEqual(job.cut.weed.lines, []);
+  assert.equal(f.pages.length, 2);
 });
 test('capture converts inches, centimeters and points without changing document units',()=>{
   for(const [unit,mm] of [[1,25.4],[4,10],[14,25.4/72]]) {const f=fixture(unit),c=capture(f);assert.equal(c.boundsMm.x,10*mm);assert.equal(c.source.unit,unit);assert.equal(f.doc.Unit,unit);}

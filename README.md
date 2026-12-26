@@ -2,6 +2,8 @@
 
 A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **87 tools**.
 
+**0.7.1** improves batch failure reporting, verifies painted CutContour strokes in exported PDFs, and protects long cutter transfers. Rebuild the native helper and Graphtec Sender when updating from source. Re-prepare older jobs with gutter cuts that lack printable artwork bounds.
+
 **New in 0.7.0:** faster CorelDRAW calls, `coreldraw_batch` for several steps in one call, a 24-hour font list cache, print placement (100% scale) checks with a page-larger-than-paper warning, applying color styles, CutContour PDFs for Roland, Summa and Mimaki RIPs, sticker bleed, personalization from a CSV file, and automatic tests on GitHub.
 
 **New in 0.6.0:** QR codes and barcodes, TIFF/JPEG/EPS/DXF export, print settings with a print-and-cut preset (it never prints), missing-font checks, object and color styles, Graphtec weeding and cut ordering, an activity log, progress updates and workflow prompts. Start with the **[production guide](docs/production-guide.md)**: it shows what to ask your assistant and the exact tool call for each feature.
@@ -193,7 +195,9 @@ The server never prints. `coreldraw_get_print_settings` reads a document's print
 
 ### Print-and-cut RIPs, bleed and CSV data
 
-`coreldraw_mark_cut_contour` gives cut lines a hairline outline in a named spot color (`CutContour` by default), overprinting, with no fill. It checks every shape before changing any. `coreldraw_export_cut_contour_pdf` writes a new PDF that keeps spot colors and overprints, then searches the file, compressed parts included, for that spot color. `coreldraw_add_bleed` puts an enlarged outline of vector artwork, or an enlarged copy of a bitmap, behind it and can check the bleed against a cut line. `coreldraw_personalize_from_csv` reads a CSV file with a header row and passes up to 100 rows per call to `coreldraw_personalize_batch`. `coreldraw_batch` runs up to 50 other tool calls in one CorelDRAW call. See the [production guide](docs/production-guide.md) for examples. Internal CorelDRAW styles, whose names start with `~`, are hidden and cannot be created.
+`coreldraw_mark_cut_contour` requires visible, printable layers for RIP output and checks the named spot outline, width, overprint, and requested fill removal. `coreldraw_export_cut_contour_pdf` uses the native helper to check for a painted stroke in the named separation on every output page. Rebuild the helper after upgrading. A result with `spotColor.found: null` requires inspection of the saved PDF.
+
+`coreldraw_add_bleed` measures bounding-box margins. Check curved edges and transparent regions visually. `coreldraw_personalize_from_csv` reads up to 100 rows per call. `coreldraw_batch` runs up to 50 tools in one call. See the [production guide](docs/production-guide.md) for examples.
 
 ### Gang sheets
 
@@ -228,6 +232,8 @@ The helper writes a managed `CorelDrawMCP.js` into CorelDRAW's User Scripts dire
 Native execution is serialized across server instances. Stdout carries MCP messages; diagnostics go to stderr. Structured edits use named Undo groups, which **do not provide transactions or rollback**. Native failures can leave partial edits. Batch responses report completed work, surviving IDs, the failed index, and unattempted items. Inspect both the response and drawing before retrying; use CorelDRAW's Undo when appropriate.
 
 ### Activity log
+
+If a confirmed native call encounters a cleanup problem, its primary response is followed by a separate `warnings` block. Check `executionConfirmed` and `recoveryRequired` before attempting any further work. The activity log records these warnings alongside the original outcome. JavaScript arguments in individual and batched calls are reduced to a digest and length before logging.
 
 Every tool call that can change a drawing or write a file is appended to `~/Library/Logs/coreldraw-mcp/activity.jsonl` once it reaches CorelDRAW. Each line records the time, duration, tool, document, Undo group name, arguments, outcome (`ok`, `partial` or `error`), any error, and a bounded copy of the result. Errors whose wording says the drawing may already have changed are marked `uncertain: true`. Raw JavaScript is recorded by SHA-256 and length only. Read-only calls are not logged. The file rolls over to `activity.1.jsonl` past 5 MB.
 

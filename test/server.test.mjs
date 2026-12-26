@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -183,6 +183,56 @@ const runHelper = result => `
 async function initialized(c) {
   await c.send('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
 }
+
+test('confirmed edits and cleanup warnings remain distinct in the MCP result and activity', async t => {
+  const warning = { cleanupError: 'Could not reset idle script', recoveryRequired: true, executionConfirmed: true };
+  const c = await client(t, 'console.log(' + JSON.stringify(JSON.stringify({ok:true, result:37, ...warning})) + ');');
+  await initialized(c);
+  const response = await c.send('tools/call', { name:'coreldraw_run_javascript', arguments:{code:'return 37;'} });
+  assert.equal(response.result.isError, false);
+  assert.equal(JSON.parse(response.result.content[0].text), 37);
+  assert.deepEqual(JSON.parse(response.result.content[1].text), { warnings: [warning] });
+  const {entries} = JSON.parse((await c.send('resources/read', {uri:'coreldraw://activity'})).result.contents[0].text);
+  assert.equal(entries[0].outcome, 'ok');
+  assert.deepEqual(entries[0].warnings, [warning]);
+});
+
+test('a failed script retains its primary error alongside a cleanup warning', async t => {
+  const warning = { cleanupError: 'Reset failed', recoveryRequired: true, executionConfirmed: true };
+  const response = { ok: false, error: 'Unknown object', ...warning };
+  const c = await client(t, 'console.log(' + JSON.stringify(JSON.stringify(response)) + '); process.exitCode = 1;');
+  await initialized(c);
+  const { result } = await c.send('tools/call', { name:'coreldraw_run_javascript', arguments:{code:'throw Error("Unknown object");'} });
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, 'Unknown object');
+  assert.deepEqual(JSON.parse(result.content[1].text), { warnings: [warning] });
+});
+
+test('batch activity redacts JavaScript on disk and through the activity resource', async t => {
+  const c = await client(t, runHelper({steps:[{ok:true, result:1}]}));
+  await initialized(c);
+  const step = {tool:'coreldraw_run_javascript', arguments:{code:'/* private test script */ return 1;'}};
+  const { result } = await c.send('tools/call', { name:'coreldraw_batch', arguments:{steps:[step]} });
+  assert.equal(result.isError, false);
+  const log = (await c.send('resources/read', {uri:'coreldraw://activity'})).result.contents[0].text;
+  assert.equal((await readFile(join(c.dir, 'activity.jsonl'), 'utf8')).includes('private test script'), false);
+  assert.equal(log.includes('private test script'), false);
+  assert.equal(JSON.parse(log).entries[0].arguments.steps[0].arguments.codeLength, step.arguments.code.length);
+});
+
+test('pre-upgrade batch logs cannot reveal JavaScript through the activity resource', async t => {
+  const c = await client(t);
+  await initialized(c);
+  const scripts = [
+    { steps: [{ tool: 'coreldraw_run_javascript', arguments: { code: 'return "private test script";' } }] },
+    { truncated: true, preview: 'private test script' },
+  ];
+  const entries = scripts.map(args => JSON.stringify({ tool: 'coreldraw_batch', arguments: args }));
+  await writeFile(join(c.dir, 'activity.jsonl'), entries.join('\n') + '\n');
+  const log = (await c.send('resources/read', {uri:'coreldraw://activity'})).result.contents[0].text;
+  assert.equal(JSON.parse(log).entries.length, 2);
+  assert.equal(log.includes('private test script'), false);
+});
 
 test('mutating calls are logged with outcome and read back as a resource; reads are not logged', async t => {
   const c = await client(t, runHelper({ shapeId: 7 }));

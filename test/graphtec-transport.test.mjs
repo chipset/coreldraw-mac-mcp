@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { EventEmitter } from 'node:events';
 const api = await import('../graphtec/transport.mjs').catch(() => ({}));
 
 async function receiver(t, handler) {
@@ -66,4 +67,23 @@ test('a stalled send fails as possibly delivered',async t=>{
 });
 test('stall timeout is bounded',async()=>{
   for(const stallTimeoutMs of [999,600001,NaN])await assert.rejects(api.sendBytes({host:'127.0.0.1',data:Buffer.from('M0,0\x03'),stallTimeoutMs}),/stall timeout/);
+});
+
+test('socket callbacks reporting write or end errors retain uncertain-send status', async t => {
+  for (const failing of ['write', 'end']) {
+    const socket = new EventEmitter();
+    socket.setNoDelay = socket.destroy = socket.destroySoon = () => {};
+    socket.write = (_, callback) => callback(failing === 'write' ? new Error('write failed') : null);
+    socket.end = callback => callback(new Error('end failed'));
+    const create = t.mock.method(net, 'createConnection', () => {
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    });
+    try {
+      await assert.rejects(api.sendBytes({ host: '127.0.0.1', data: Buffer.from('test'), stallTimeoutMs: 1000 }),
+        error => error.mayHaveSent && error.message.includes(failing + ' failed'));
+    } finally {
+      create.mock.restore();
+    }
+  }
 });

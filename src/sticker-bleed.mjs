@@ -8,12 +8,12 @@ const name = 'coreldraw_add_bleed';
 const id = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 
 export const bleedTools = [
-  defineTool(name, 'Add bleed behind sticker artwork on the active page so the print runs past the cut line. For vector artwork, an outside offset of the artwork outline is filled with the edge color (the largest solid fill in the artwork unless color is given) and placed behind it. For one bitmap, an enlarged copy goes behind it. Give cutId to check that the bleed reaches past that cut line all round. Sizes are in millimeters. One Undo group.', {
+  defineTool(name, 'Add bleed behind sticker artwork on the active page. Vector artwork uses an outside offset with the largest solid fill or the supplied color. A bitmap uses an enlarged copy. Give cutId to measure bounding-box margins in millimeters. Positive margins leave contour coverage unknown. One Undo group.', {
     document: documentProperty,
     ids: { type: 'array', items: id, minItems: 1, maxItems: 200, uniqueItems: true, description: 'The artwork: top-level objects or groups.' },
     bleedMm: { type: 'number', minimum: 0.2, maximum: 20, description: 'How far the bleed reaches past the artwork. Defaults to 2 mm.' },
     color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$', description: 'Bleed color for vector artwork. Defaults to the largest solid fill.' },
-    cutId: { ...id, description: 'A cut line to check against. The bleed must cover it with room to spare.' },
+    cutId: { ...id, description: 'Cut line whose bounding box should be compared with the bleed bounds.' },
   }, ['document', 'ids'], { destructive: false }),
 ];
 
@@ -22,12 +22,17 @@ function value(read){try{var v=read();return v===undefined?null:v;}catch(e){retu
 var mm=host.ConvertUnits(1,3,doc.Unit);
 if(!(mm>0))throw new Error('CorelDRAW could not convert millimeters to document units');
 var bleed=args.bleedMm*mm,tolerance=mm/20;
-function box(s){return [s.LeftX,s.BottomY,s.LeftX+s.SizeWidth,s.BottomY+s.SizeHeight];}
+function box(s){
+  var x=s.LeftX,y=s.BottomY,w=s.SizeWidth,h=s.SizeHeight;
+  if(![x,y,w,h].every(function(v){return typeof v==='number'&&isFinite(v);})||w<0||h<0)throw new Error('Shape bounds unavailable');
+  return [x,y,x+w,y+h];
+}
 function union(boxes){var u=boxes[0].slice();for(var i=1;i<boxes.length;i++){u[0]=Math.min(u[0],boxes[i][0]);u[1]=Math.min(u[1],boxes[i][1]);u[2]=Math.max(u[2],boxes[i][2]);u[3]=Math.max(u[3],boxes[i][3]);}return u;}
 function toMm(v){return Math.round(v/mm*100)/100;}
 var roots=[];
 for(var i=0;i<args.ids.length;i++)roots.push(getShape(args.ids[i]));
 var art=union(roots.map(box));
+var cutBounds=args.cutId===undefined?null:box(getShape(args.cutId));
 // ZOrder 1 is the front; the bleed goes behind the rearmost artwork object.
 var back=roots[0];
 for(var j=1;j<roots.length;j++){var z=value(function(){return roots[j].ZOrder;}),bz=value(function(){return back.ZOrder;});if(typeof z==='number'&&typeof bz==='number'&&z>bz)back=roots[j];}
@@ -86,15 +91,15 @@ result.OrderBackOf(back);
 try{result.Name='MCP bleed';}catch(e){}
 var got=box(result);
 var reach=[art[0]-got[0],art[1]-got[1],got[2]-art[2],got[3]-art[3]];
-for(var s=0;s<4;s++)if(reach[s]<bleed-tolerance*4)throw new Error('The bleed reaches only '+toMm(Math.min.apply(null,reach))+' mm past the artwork, not '+args.bleedMm+' mm');
+for(var s=0;s<4;s++)if(reach[s]<bleed-tolerance)throw new Error('The bleed reaches only '+toMm(Math.min.apply(null,reach))+' mm past the artwork, not '+args.bleedMm+' mm');
 var cut=null,warnings=[];
-if(args.cutId!==undefined){
-  var c=box(getShape(args.cutId));
+if(cutBounds){
+  var c=cutBounds;
   var margins=[c[0]-got[0],c[1]-got[1],got[2]-c[2],got[3]-c[3]].map(toMm),least=Math.min.apply(null,margins);
-  cut={shapeId:args.cutId,marginsMm:{left:margins[0],bottom:margins[1],right:margins[2],top:margins[3]},leastMm:least,covered:least>0};
+  cut={shapeId:args.cutId,marginsMm:{left:margins[0],bottom:margins[1],right:margins[2],top:margins[3]},leastMm:least,boundsCovered:least>0,covered:least>0?null:false};
   if(least<=0)warnings.push('The bleed does not reach past the cut line on every side. Increase bleedMm.');
   else if(least<0.5)warnings.push('The bleed reaches only '+least+' mm past the cut line. 1 mm or more is safer.');
-  warnings.push('Margins are measured on bounding boxes; check concave corners by eye.');
+  warnings.push('Margins use bounding boxes. Check the entire cut contour for gaps, including curved edges and transparent areas.');
 }
 return {document:describeDocument(doc),bleed:describeShape(result),method:method,bleedMm:args.bleedMm,color:fillColor,
   reachMm:{left:toMm(reach[0]),bottom:toMm(reach[1]),right:toMm(reach[2]),top:toMm(reach[3])},cut:cut,warnings:warnings};`;

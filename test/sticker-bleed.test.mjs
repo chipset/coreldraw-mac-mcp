@@ -64,7 +64,8 @@ test('vector bleed is an outline offset in the largest solid fill, behind the ar
   assert.equal(result.method, 'outline offset');
   assert.equal(result.color, '#1E88E5');
   assert.deepEqual(result.reachMm, { left: 2, bottom: 2, right: 2, top: 2 });
-  assert.deepEqual([result.cut.leastMm, result.cut.covered], [1, true]);
+  assert.deepEqual([result.cut.leastMm, result.cut.boundsCovered, result.cut.covered], [1, true, null]);
+  assert.match(result.warnings.join(' '), /bounding box/i);
   assert.equal(ring.Name, 'MCP bleed');
 });
 
@@ -80,6 +81,21 @@ test('bitmap bleed is an enlarged copy, and short bleed or a cut outside it is r
   assert.match(result.warnings[0], /does not reach past the cut line/);
   const art = shape({ x: 0, y: 0, w: 10, h: 10, fill: '#000000' });
   assert.throws(() => run({ document: 'name:Art', ids: [art.StaticID] }, corel([art], { shortContour: true })), /reaches only 1 mm/);
+});
+
+test('transparent padding can enclose the cut bounds without proving ink coverage', () => {
+  const bitmap = shape({ x: 0, y: 0, w: 40, h: 20, type: 5 });
+  bitmap.Duplicate = () => shape({ x: 0, y: 0, w: 40, h: 20, type: 5 });
+  const cut = shape({ x: 0, y: 0, w: 40, h: 20 });
+  const result = run({ ids: [bitmap.StaticID], cutId: cut.StaticID }, corel([bitmap, cut]));
+  assert.equal(result.cut.boundsCovered, true);
+  assert.equal(result.cut.covered, null);
+});
+
+test('a minimum bleed cannot pass when native resize and move are ignored', () => {
+  const bitmap = shape({ x: 0, y: 0, w: 40, h: 20, type: 5 });
+  bitmap.Duplicate = () => ({ ...shape({ x: 0, y: 0, w: 40, h: 20, type: 5 }), SetSize() {}, Move() {} });
+  assert.throws(() => run({ ids: [bitmap.StaticID], bleedMm: 0.2 }, corel([bitmap])), /reaches only 0 mm/);
 });
 
 test('bleed arguments are checked before anything runs', async () => {

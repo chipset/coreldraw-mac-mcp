@@ -4,6 +4,8 @@ import { mkdtemp, writeFile, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CorelBridge } from '../src/bridge.mjs';
+import { promises as files } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 
 async function fixture(t, code) {
   const dir = await mkdtemp(join(tmpdir(), 'corel-helper-test-'));
@@ -30,6 +32,81 @@ test('native failures and malformed responses surface clearly', async t => {
   await assert.rejects(new CorelBridge({ helper: a.helper }).status(), /Accessibility permission/);
   const b = await fixture(t, 'console.log("not json");');
   await assert.rejects(new CorelBridge({ helper: b.helper }).status(), /invalid JSON/i);
+});
+
+test('a cleanup warning preserves confirmed primitive results and native errors', async t => {
+  const warning = { cleanupError: 'Could not reset script', executionConfirmed: true, recoveryRequired: true };
+  const { helper } = await fixture(t, `
+    import { readFileSync } from 'node:fs';
+    const failure = readFileSync(process.argv[4], 'utf8').includes('nativeFailure');
+    const result = failure ? { ok:false, error:'Layer locked' } : { ok:true, result:false };
+    console.log(JSON.stringify({ ...result, ...${JSON.stringify(warning)} }));
+    if (failure) process.exitCode = 1;
+  `);
+  const bridge = new CorelBridge({ helper });
+  const warnings = [];
+  const onWarning = value => warnings.push(value);
+  assert.equal(await bridge.run('return false;', { onWarning }), false);
+  await assert.rejects(bridge.run('nativeFailure();', { onWarning }), { message: 'Layer locked' });
+  assert.deepEqual(warnings, [warning, warning]);
+  assert.equal(await bridge.run('return false;', { onWarning() { throw new Error('Listener failed'); } }), false);
+});
+
+test('cleanup warnings preserve save and export verification and publication', async t => {
+  const warning = { cleanupError: 'Dismissal failed', executionConfirmed: true, recoveryRequired: false };
+  const { dir, helper } = await fixture(t, `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import vm from 'node:vm';
+    const [,bundle,path,prefix] = process.argv.slice(2);
+    vm.runInNewContext(readFileSync(path, 'utf8'), { writeFileSync, alert(value) {
+      console.log(JSON.stringify({ ...JSON.parse(value.slice(prefix.length)), ...${JSON.stringify(warning)} }));
+    } });
+  `);
+  const bridge = new CorelBridge({ helper });
+  const warnings = [];
+  const onWarning = value => warnings.push(value);
+  const savePath = join(dir, 'test.cdr'), exportPath = join(dir, 'test.svg');
+  const saved = await bridge.run(`var path=${JSON.stringify(savePath)};
+    writeFileSync(path,'RIFF0000CDR2');return {fullFileName:path,previousFullFileName:''};`, { savePath, onWarning });
+  assert.equal(saved.fileFormat, 'riff-cdr');
+  const result = await bridge.run(`writeFileSync(__corelOutputPath,'<svg/>');return {exportedPath:__corelOutputPath};`,
+    { exportPath, format: 'svg', onWarning });
+  assert.equal(result.path, exportPath);
+  assert.equal(await readFile(exportPath, 'utf8'), '<svg/>');
+  await assert.rejects(bridge.run(`writeFileSync(__corelOutputPath,'bad');return {exportedPath:__corelOutputPath};`,
+    { exportPath: join(dir, 'invalid.svg'), format: 'svg', onWarning }), /Export not verified/);
+  assert.deepEqual(warnings, [warning, warning, warning]);
+});
+
+test('staging cleanup failures leave the confirmed export accessible and clean the request directory', async t => {
+  const { dir, helper } = await fixture(t, `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    const source = readFileSync(process.argv[4], 'utf8');
+    const exportedPath = JSON.parse(source.match(/var __corelOutputPath = (.*);/)[1]);
+    writeFileSync(exportedPath, '<svg/>');
+    console.log(JSON.stringify({ok: true, result: {exportedPath}}));
+  `);
+  const bridge = new CorelBridge({ helper, tempRoot: dir });
+  const warnings = [], exportPath = join(dir, 'verified.svg');
+  const remove = files.rm;
+  const stub = t.mock.method(files, 'rm', async (path, options) => {
+    if (path.startsWith(join(dir, '.coreldraw-export-'))) throw new Error('Staging cleanup denied');
+    await remove(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await bridge.run('return null;', { exportPath, format: 'svg', onWarning: value => warnings.push(value) });
+    assert.equal(result.path, exportPath);
+    assert.equal(await readFile(exportPath, 'utf8'), '<svg/>');
+    assert.equal((await readdir(dir)).some(item => item.startsWith('coreldraw-mcp-')), false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0].cleanupError, /Staging cleanup denied/);
+    assert.equal(warnings[0].executionConfirmed, true);
+    assert.equal(warnings[0].recoveryRequired, false);
+  } finally {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test('bridge kills timed out helpers and marks execution outcome uncertain', async t => {
