@@ -8,7 +8,7 @@ import {saveJob,inspectJob,planJobProgram,writeNewFile,sendJob,clearSendState} f
 import {probeCutter} from './transport.mjs';
 
 const booleanFlags=new Set(['aligned','panel-matched','verify-device','acknowledge-uncertain']);
-const allowed=new Set(['job','output','document','cut-layer','sheet-width','sheet-height','length','thickness','gap','name','host','port','step','sha256','timeout',...booleanFlags]);
+const allowed=new Set(['job','output','document','cut-layer','sheet-width','sheet-height','length','thickness','gap','name','host','port','step','sha256','timeout','stall-timeout',...booleanFlags]);
 function parse(tokens){const args={};for(let i=0;i<tokens.length;i++){
   if(!tokens[i].startsWith('--'))throw new Error('Unexpected argument: '+tokens[i]);
   const key=tokens[i].slice(2);if(!allowed.has(key)||Object.hasOwn(args,key))throw new Error('Unknown or repeated flag: --'+key);
@@ -55,12 +55,12 @@ export async function runCLI(argv){
     if(command==='plan-gpgl')return {status:'offline-plan',path:inspected.path,...metadata};
     return {...await writeNewFile(required(a,'output'),data),...metadata};
   }
-  const target={host:required(a,'host'),port:numeric(a,'port',9100),timeoutMs:numeric(a,'timeout',5000)};
+  if(!['probe','clear-send-state','send'].includes(command))throw new Error('Unknown command: '+command);
+  const target={host:required(a,'host'),port:numeric(a,'port',9100),timeoutMs:numeric(a,'timeout',5000),stallTimeoutMs:numeric(a,'stall-timeout',60000)};
   if(command==='probe')return probeCutter(target);
   if(command==='clear-send-state')return clearSendState({...target,acknowledgeUncertain:a['acknowledge-uncertain']===true});
-  if(command==='send')return sendJob({...target,jobPath:required(a,'job'),stepMm:numeric(a,'step',.025),sha256:required(a,'sha256'),
+  return sendJob({...target,jobPath:required(a,'job'),stepMm:numeric(a,'step',.025),sha256:required(a,'sha256'),
     aligned:a.aligned===true,panelMatched:a['panel-matched']===true,verifyDevice:a['verify-device']===true});
-  throw new Error('Unknown command: '+command);
 }
 
 try{const result=await runCLI(process.argv.slice(2));process.stdout.write(JSON.stringify(result)+'\n');}

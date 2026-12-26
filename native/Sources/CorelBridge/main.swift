@@ -138,7 +138,13 @@ do {
     do { result = try ui.run(path: managedURL.path, prefix: args[4], beforeActivation: { try recovery.begin(prefix: args[4], bundleID: bundleID, pid: process.processIdentifier, managedPath: managedURL.path) }) }
     catch { result = ["ok": false, "error": error.localizedDescription] }
     // Ordinary completion leaves an inert script instead of the last drawing mutation.
-    try idleScript.write(to: managedURL, atomically: true, encoding: .utf8)
-    if ui.responseReceived { try recovery.complete() }
+    // A cleanup failure must not replace the script outcome, which has already happened.
+    do {
+        try idleScript.write(to: managedURL, atomically: true, encoding: .utf8)
+        if ui.responseReceived { try recovery.complete() }
+    } catch {
+        let outcome = (try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "unavailable"
+        result = ["ok": false, "error": "Bridge cleanup failed after the script was dispatched: \(error.localizedDescription). The script outcome was: \(outcome). Inspect your document; the bridge may require recovery before the next script."]
+    }
 } catch { result = ["ok": false, "error": error.localizedDescription] }
 output(result, code: (result["ok"] as? Bool) == true ? 0 : 1)

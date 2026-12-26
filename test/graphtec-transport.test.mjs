@@ -48,3 +48,22 @@ test('refused connection fails without claiming successful delivery',async()=>{
     assert.equal(error.mayHaveSent,false);return /connect|refused/i.test(error.message);
   });
 });
+test('slow receivers are not cut off by the connection timeout while bytes keep flowing',async t=>{
+  let received=0,complete;const done=new Promise(resolve=>complete=resolve);
+  const data=Buffer.alloc(2*1024*1024,0x4d);
+  const target=await receiver(t,socket=>{socket.pause();setTimeout(()=>socket.resume(),300);
+    socket.on('data',b=>received+=b.length);socket.on('end',()=>{socket.end();complete();});});
+  const result=await api.sendBytes({...target,data,timeoutMs:50});await done;
+  assert.equal(result.status,'delivered-to-socket');assert.equal(received,data.length);
+});
+test('a stalled send fails as possibly delivered',async t=>{
+  // Paused receivers never see EOF, so close them before the server waits on them.
+  const sockets=[];t.after(()=>sockets.forEach(socket=>socket.destroy()));
+  const target=await receiver(t,socket=>{sockets.push(socket);socket.pause();});
+  await assert.rejects(api.sendBytes({...target,data:Buffer.alloc(2*1024*1024,0x4d),stallTimeoutMs:1000}),error=>{
+    assert.equal(error.mayHaveSent,true);return /stalled/i.test(error.message);
+  });
+});
+test('stall timeout is bounded',async()=>{
+  for(const stallTimeoutMs of [999,600001,NaN])await assert.rejects(api.sendBytes({host:'127.0.0.1',data:Buffer.from('M0,0\x03'),stallTimeoutMs}),/stall timeout/);
+});

@@ -132,7 +132,7 @@ export class CorelBridge {
     bundleId = process.env.CORELDRAW_BUNDLE_ID || 'com.corel.coreldrawsuite.2021.coreldraw',
     timeoutSeconds = Number(process.env.CORELDRAW_TIMEOUT_SECONDS || 30),
     timeoutGraceMs = 3000, tempRoot = tmpdir() } = {}) {
-    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0 || timeoutSeconds > 120) throw new Error('CORELDRAW_TIMEOUT_SECONDS must be between 0 and 120');
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 120) throw new Error('CORELDRAW_TIMEOUT_SECONDS must be between 1 and 120');
     this.helper = helper; this.bundleId = bundleId; this.timeoutSeconds = timeoutSeconds;
     this.timeoutGraceMs = timeoutGraceMs; this.tempRoot = tempRoot;
     this.queue = Promise.resolve();

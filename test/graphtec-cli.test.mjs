@@ -22,6 +22,9 @@ test('CLI refuses incomplete send requests and unknown flags with structured err
     const result=await invoke(args);assert.notEqual(result.code,0);assert.equal(typeof result.value.error,'string');
   }
 });
+test('CLI reports unknown commands instead of missing network flags',async()=>{
+  const result=await invoke(['inspct','--job','x.json']);assert.notEqual(result.code,0);assert.match(result.value.error,/Unknown command: inspct/);
+});
 
 test('CLI builds a printable 10 mm calibration sheet and checks the export offline',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'graphtec-calibration-'));

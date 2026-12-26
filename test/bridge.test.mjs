@@ -34,8 +34,13 @@ test('native failures and malformed responses surface clearly', async t => {
 
 test('bridge kills timed out helpers and marks execution outcome uncertain', async t => {
   const { helper } = await fixture(t, 'setTimeout(() => {},10000);');
-  const bridge = new CorelBridge({ helper, timeoutSeconds: 0.05, timeoutGraceMs: 0 });
+  const bridge = new CorelBridge({ helper, timeoutSeconds: 1, timeoutGraceMs: 0 });
   await assert.rejects(bridge.run('return 1;'), /timed out.*may have.*executed/i);
+});
+
+test('bridge timeout matches the native helper range', () => {
+  for (const timeoutSeconds of [0, 0.5, 120.5, NaN]) assert.throws(() => new CorelBridge({ timeoutSeconds }), /between 1 and 120/);
+  assert.doesNotThrow(() => new CorelBridge({ timeoutSeconds: 1 }));
 });
 
 test('queued requests run serially', async t => {

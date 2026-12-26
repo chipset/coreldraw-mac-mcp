@@ -111,6 +111,10 @@ For example, use 210 and 297 for A4. `inspect` returns the job SHA-256 and nomin
 mark distances. The `programSha256` reported by `plan-gpgl` matches
 `export-gpgl` and `send` at the same panel step. Inspect again after any job
 change. All three send flags remain required operator checks.
+`--timeout` (50–30000 ms, default 5000) limits only the TCP connection. Once
+bytes are dispatched, a send fails only if the cutter accepts no bytes for
+`--stall-timeout` (1000–600000 ms, default 60000), so long jobs are not cut off
+while the cutter works through its buffer.
 
 ## Interrupted-send recovery
 
