@@ -148,6 +148,7 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 | Inspection and production | `coreldraw_find_objects`, `coreldraw_inspect_curve`, `coreldraw_production_preflight`, `coreldraw_list_spot_palettes`, `coreldraw_inspect_print_colors`, `coreldraw_apply_spot_color` |
 | Object labels | `coreldraw_save_object_labels`, `coreldraw_resolve_object_labels` |
 | Graphtec print-and-cut | `coreldraw_prepare_graphtec_job`, `coreldraw_preflight_graphtec_job` |
+| Barcodes | `coreldraw_create_barcode` |
 
 ### Files and previews
 
@@ -156,6 +157,12 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 - `coreldraw_import_file` imports nonempty regular local CDR, PDF, SVG, PNG, or JPEG files. Symbolic-link sources are refused.
 - `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG export the active page by default. Use `scope: "selection"` with a nonempty selection in the active drawing to export those objects. PDF uses the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PDF signatures establish file format only. PDF/X conformance and output plates require independent verification.
 - `coreldraw_preview` writes a new PNG and returns an MCP image plus metadata. It supports the same page and selection scopes. Inline images are limited to 16 MiB.
+
+### Barcodes
+
+`coreldraw_create_barcode` draws a QR code, Code 128 or EAN-13 barcode as one filled native curve, with no fonts or plug-ins involved. Give the lower-left `x`/`y` and full `width` in document units, quiet zone included; linear barcodes also need `height`. QR codes use byte mode (UTF-8, up to 1,000 bytes) at error correction L, M (default), Q or H, and choose the smallest version that fits. Code 128 accepts printable ASCII and packs digit runs automatically. EAN-13 accepts 12 digits and adds the check digit, or 13 digits with a correct one. `humanReadable: true` groups the text under a linear barcode.
+
+The encoders are checked by decoding their output with the macOS Vision framework: run `npm run verify:barcodes`. Scan a printed sample at its final size before production, especially for small modules or colored bars.
 
 ### Gang sheets
 

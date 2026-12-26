@@ -13,6 +13,7 @@ import { advancedStyleTools, buildAdvancedStyleOperation } from './advanced-styl
 import { printProductionTools, buildPrintProductionOperation } from './print-production.mjs';
 import { objectLabelTools, buildObjectLabelOperation } from './object-labels.mjs';
 import { gangSheetTools, buildGangSheetOperation } from './gang-sheet.mjs';
+import { barcodeTools, buildBarcodeOperation } from './barcode-tool.mjs';
 
 const coordinate = { type: 'number', minimum: -1000000, maximum: 1000000 };
 const dimension = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
@@ -52,7 +53,7 @@ export const tools = [
     code: { type: 'string', minLength: 1, maxLength: 100000 },
   }, ['code']),
   ...[...editorTools, ...fileTools, ...workflowTools, ...objectOperationTools, ...pageTools, ...inspectionTools,
-    ...advancedArtworkTools, ...advancedStyleTools, ...printProductionTools]
+    ...advancedArtworkTools, ...advancedStyleTools, ...printProductionTools, ...barcodeTools]
     .map(tool => ({...tool,inputSchema:{...tool.inputSchema,properties:{document:documentProperty,...tool.inputSchema.properties}}})),
 ];
 
@@ -122,8 +123,10 @@ export async function buildOperation(name, args = {}) {
   if (labelOperation) return labelOperation;
   let operation = buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args)
     || buildPageOperation(name,args) || buildInspectionOperation(name,args) || buildAdvancedArtworkOperation(name,args)
-    || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args) || buildGangSheetOperation(name);
+    || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args) || buildGangSheetOperation(name)
+    || buildBarcodeOperation(name,args);
   if (!operation) operation = await buildFileOperation(name,args);
   if (!operation) throw new Error(`Tool is not implemented: ${name}`);
-  return {...operation,code:documentScript(args,operation.body,{mutates:operation.mutates,label:operation.label})};
+  // A builder may return derived arguments (such as barcode geometry) for the native script.
+  return {...operation,code:documentScript(operation.args??args,operation.body,{mutates:operation.mutates,label:operation.label})};
 }

@@ -16,6 +16,7 @@
     "native:production": "node examples/accept-production.mjs",
     "sender": "node graphtec/cli.mjs",
     "sender:build": "./scripts/build-sender.sh",
-    "sender:test": "swift test --package-path sender"
+    "sender:test": "swift test --package-path sender",
+    "verify:barcodes": "node scripts/verify-barcodes.mjs"
   }
 }
