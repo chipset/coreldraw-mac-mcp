@@ -5,6 +5,7 @@ const listName = 'coreldraw_list_styles';
 const createName = 'coreldraw_create_style';
 const applyName = 'coreldraw_apply_style';
 const colorName = 'coreldraw_create_color_style';
+const applyColorName = 'coreldraw_apply_color_style';
 const styleName = { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^~].*$', description: 'Names starting with ~ are reserved for CorelDRAW internal styles.' };
 const id = { type: 'integer', minimum: 1, maximum: 2147483647 };
 
@@ -28,6 +29,13 @@ export const styleTools = [
     document: documentProperty, name: styleName,
     color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
   }, ['document', 'name', 'color'], { destructive: false }),
+  defineTool(applyColorName, 'Fill or outline shapes on the active page with an existing color style, so they follow the style when it is edited. Pick the style by name, or by its position in coreldraw_list_styles colorStyles (1 is the first). Each shape is checked to show the style color afterwards, and linked reports whether it follows the style.', {
+    document: documentProperty,
+    name: { type: 'string', minLength: 1, maxLength: 200 },
+    index: { type: 'integer', minimum: 1, maximum: 500, description: 'Position in the colorStyles list, starting at 1.' },
+    target: { type: 'string', enum: ['fill', 'outline'] },
+    ids: { type: 'array', items: id, minItems: 1, maxItems: 500, uniqueItems: true },
+  }, ['document', 'target', 'ids'], { destructive: false }),
 ];
 
 const styleRuntime = `
@@ -47,13 +55,22 @@ function describeStyle(s){
     category:value(function(){return String(s.CategoryName);}),
     basedOn:basedOn?String(value(function(){return basedOn.Name;})||''):null};
 }
+// On the Mac, Name on a color is a method, not text; keep only real strings.
+function colorName(c){
+  var n=value(function(){return c.Name;});
+  if(typeof n!=='string')n=value(function(){var called=c.Name(false);return typeof called==='string'?called:null;});
+  return n||null;
+}
+function colorHex(c){
+  var hex=value(function(){return String(c.HexValue);})||value(function(){return String(c.Color.HexValue);});
+  return hex?hex.replace(/^#?/,'#').toUpperCase():null;
+}
 function listColorStyles(){
   var colors=value(function(){return sheet().AllColorStyles;});
+  var position=0;
   return listCollection(colors,500,function(c){
-    // On the Mac, Name on a color is a method, not text; keep only real strings.
-    var n=value(function(){return c.Name;});
-    if(typeof n!=='string')n=value(function(){var called=c.Name(false);return typeof called==='string'?called:null;});
-    return {name:n||null,color:value(function(){return String(c.HexValue);})||value(function(){return String(c.Color.HexValue);})};
+    position++;
+    return {index:position,name:colorName(c),color:colorHex(c)};
   });
 }`;
 
@@ -98,12 +115,45 @@ var added=null;
 for(var j=0;j<after.items.length;j++)if(after.items[j].name===args.name)added=after.items[j];
 return {document:describeDocument(doc),colorStyle:added||{name:args.name,nameReadable:false},color:args.color.toUpperCase(),colorStyleCount:after.count};`;
 
+const applyColorBody = `${styleRuntime}
+var colors=value(function(){return sheet().AllColorStyles;}),n=colors?value(function(){return colors.Count;})||0:0,style=null,index=null;
+if(args.index!==undefined){
+  if(args.index>n)throw new Error('There are only '+n+' color styles');
+  style=colors.Item(args.index);index=args.index;
+}else{
+  for(var i=1;i<=n;i++){var c=colors.Item(i);if(colorName(c)===args.name){if(style)throw new Error('More than one color style is named '+args.name);style=c;index=i;}}
+  if(!style)throw new Error('No color style named '+args.name+' was found. If coreldraw_list_styles shows names as null, pick the style by index.');
+}
+var want=colorHex(style);
+if(!want)throw new Error('The color style color could not be read');
+var shapes=[];
+for(var j=0;j<args.ids.length;j++)shapes.push(getShape(args.ids[j]));
+var applied=[],mismatched=[];
+for(var k=0;k<shapes.length;k++){
+  var shape=shapes[k];
+  if(args.target==='fill')shape.Fill.ApplyUniformFill(style);
+  else{
+    if(shape.Outline.Type===0)throw new Error('Shape '+shape.StaticID+' has no outline to color');
+    shape.Outline.Color=style;
+  }
+  var now=args.target==='fill'?value(function(){return shape.Fill.UniformColor;}):value(function(){return shape.Outline.Color;});
+  if(colorHex(now)!==want)mismatched.push(shape.StaticID);
+  // A linked color carries the style's palette identifier; editing the style then recolors the shape.
+  var palette=value(function(){return String(now.PaletteIdentifier);}),stylePalette=value(function(){return String(style.PaletteIdentifier);});
+  applied.push({shapeId:shape.StaticID,color:colorHex(now),linked:palette&&stylePalette?palette===stylePalette:null});
+}
+if(mismatched.length)throw new Error('Shapes '+JSON.stringify(mismatched)+' do not show the color style color '+want);
+return {document:describeDocument(doc),colorStyle:{index:index,name:colorName(style),color:want},target:args.target,shapes:applied};`;
+
 export function buildStyleOperation(name, args) {
   switch (name) {
     case listName: return { mutates: false, label: 'List styles', body: listBody, timeoutSeconds: 90 };
     case createName: return { mutates: true, label: 'MCP create style', body: createBody, timeoutSeconds: 90 };
     case applyName: return { mutates: true, label: 'MCP apply style', body: applyBody, timeoutSeconds: 90 };
     case colorName: return { mutates: true, label: 'MCP color style', body: colorBody, timeoutSeconds: 90 };
+    case applyColorName:
+      if ((args.name === undefined) === (args.index === undefined)) throw new Error('Give exactly one of name or index');
+      return { mutates: true, label: 'MCP apply color style', body: applyColorBody, timeoutSeconds: 90 };
     default: return null;
   }
 }

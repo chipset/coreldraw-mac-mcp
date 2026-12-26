@@ -46,6 +46,7 @@ async function executeOperation(operation, signal, onProgress) {
   if (operation.status) return bridge.status(signal);
   if (operation.recovery) return bridge.recover(signal);
   if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, { signal, onProgress });
+  if (operation.local) return operation.local();
   const result = await bridge.run(operation.code, { ...operation, signal, onProgress });
   // Some tools refine the native result with local checks, such as macOS font lookup.
   return operation.finish ? operation.finish(result) : result;

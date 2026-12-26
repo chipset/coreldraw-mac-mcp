@@ -22,9 +22,9 @@ const definitions = [
 4. Call coreldraw_prepare_graphtec_job with document ${a.document}, outputPath ${a.output_path}, cutLayer "${a.cut_layer || 'Sticker Kiss Cut'}"${a.sheet_width_mm ? `, sheetWidthMm ${a.sheet_width_mm}` : ''}${a.sheet_height_mm ? `, sheetHeightMm ${a.sheet_height_mm}` : ''}.
 5. Call coreldraw_preflight_graphtec_job on ${a.output_path} and report the plotted bounds and rounding.
 6. Call coreldraw_preview on the new page so I can see it.
-7. Call coreldraw_set_print_settings for ${a.document} with preset print-and-cut and page set to the pageIndex from step 4. This does not print.
+7. Call coreldraw_set_print_settings for ${a.document} with preset print-and-cut and page set to the pageIndex from step 4. This does not print. Report its warnings: tell me if the page is larger than the paper, or if the placement could not be set to As in document (100%).
 
-Do not retry a step that reports an uncertain outcome; tell me instead. Remind me to print the new page myself with "As in document" (100%) scale, since scripts cannot set the scale, and to align the four marks on the cutter before sending from Graphtec Sender.`,
+Do not retry a step that reports an uncertain outcome; tell me instead. Remind me to print the new page myself, to check that the Print dialog shows "As in document" (100%), and to align the four marks on the cutter before sending from Graphtec Sender.`,
   },
   {
     name: 'preflight_for_print',
@@ -64,16 +64,22 @@ Do not retry a step that reports an uncertain outcome; tell me instead. Remind m
     description: 'Duplicate a design for a list of names or values, replacing its text fields.',
     arguments: [
       argument('document', 'Document id from coreldraw_list_documents.', true),
-      argument('records', 'One record per line. Use "field=value; field=value" or just a value for a single text field.', true),
+      argument('records', 'One record per line. Use "field=value; field=value" or just a value for a single text field. Or give csv_path instead.', false),
+      argument('csv_path', 'Absolute path of a CSV file with a header row, instead of records.', false),
     ],
-    render: a => `Personalize a design in CorelDRAW document ${a.document} for these records:
-
-${a.records}
+    render: a => {
+      if (!a.records === !a.csv_path) throw new Error('Give records or csv_path');
+      const source = a.csv_path ? `the rows of the CSV file ${a.csv_path}` : `these records:\n\n${a.records}`;
+      const call = a.csv_path
+        ? `Call coreldraw_personalize_from_csv with path ${a.csv_path}, sourceId, the fields, columns mapping each field to its CSV header, and offsets that keep copies from overlapping. If the result has nextStartRow, place the next copies clear of the first ones and call it again with that startRow.`
+        : 'Call coreldraw_personalize_batch with sourceId, the fields, one record per line above, and offsets that keep copies from overlapping.';
+      return `Personalize a design in CorelDRAW document ${a.document} for ${source}
 
 1. Call coreldraw_list_objects for ${a.document} and find the group that holds the design and its text objects. Ask me which group to use if there is more than one candidate.
-2. Map each record field to one text object in that group and confirm the mapping with me.
-3. Call coreldraw_personalize_batch with sourceId, the fields, one record per line above, and offsets that keep copies from overlapping.
-4. Report the created copies and any failures. Do not retry a partial batch automatically.`,
+2. Map each ${a.csv_path ? 'CSV column' : 'record field'} to one text object in that group and confirm the mapping with me.
+3. ${call}
+4. Report the created copies and any failures. Do not retry a partial batch automatically.`;
+    },
   },
 ];
 

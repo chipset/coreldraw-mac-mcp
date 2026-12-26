@@ -65,6 +65,6 @@ function getShapes(ids){
 }
 ${mutates ? `doc.BeginCommandGroup(${json(label)});
 try{return (function(){${body}\n})();}
-catch(error){throw new Error(String(error.message||error)+'; edits may be partial. Use Undo for the '+${json(label)}+' command group.');}
+catch(error){var message=String(error.message||error);if(message.indexOf('Nothing was changed')>=0)throw new Error(message);throw new Error(message+'; edits may be partial. Use Undo for the '+${json(label)}+' command group.');}
 finally{doc.EndCommandGroup();}` : body}`;
 }

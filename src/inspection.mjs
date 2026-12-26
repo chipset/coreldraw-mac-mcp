@@ -190,6 +190,11 @@ function bitmapCheck(s,m,parentId){
 }
 var fontNames;
 function fontCheck(shape){
+  if(fontNames===undefined&&args.fontInventory){
+    // A cached inventory from the server avoids reading the slow native font list.
+    fontNames=Object.create(null);
+    for(var c=0;c<args.fontInventory.length;c++)fontNames[args.fontInventory[c].toLowerCase()]=true;
+  }
   if(fontNames===undefined){
     fontNames=null;
     var fonts=read(host,'FontList'),n=count(fonts);

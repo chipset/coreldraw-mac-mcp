@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { defineTool } from './tool-schema.mjs';
 import { documentProperty } from './document.mjs';
 
@@ -7,17 +10,51 @@ const usedName = 'coreldraw_document_fonts';
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 
 export const fontTools = [
-  defineTool(listName, 'List the fonts CorelDRAW can use, optionally filtered by a case-insensitive name substring. Vertical "@" variants are hidden unless asked for. Paged with offset and limit.', {
+  defineTool(listName, 'List the fonts CorelDRAW can use, optionally filtered by a case-insensitive name substring. Vertical "@" variants are hidden unless asked for. Paged with offset and limit. Reading the list from CorelDRAW takes about a minute, so it is cached for 24 hours; a cached answer does not contact CorelDRAW. Pass refresh after installing fonts.', {
     query: { type: 'string', minLength: 1, maxLength: 200 },
     includeVertical: { type: 'boolean' },
+    refresh: { type: 'boolean', description: 'Read the list from CorelDRAW again instead of using the cache.' },
     offset: integer(0, 100000), limit: integer(1, 1000),
   }, [], { readOnly: true }),
   defineTool(usedName, 'Report every font used by text on the chosen pages of one document, character by character so mixed-font text is covered, and flag fonts that are not installed. Recurses into groups. A missing font means CorelDRAW is showing a substitute and the print will not match the design. Text is read up to 20000 characters per object; longer text is marked incomplete.', {
     document: documentProperty,
     pages: { type: 'array', items: integer(1, 100000), minItems: 1, maxItems: 100, uniqueItems: true, description: 'Defaults to the active page.' },
     allPages: { type: 'boolean' },
+    refresh: { type: 'boolean', description: 'Read the installed font list from CorelDRAW again instead of using the cache.' },
   }, [], { readOnly: true }),
 ];
+
+// The installed font list, cached on disk between server runs.
+const cacheHours = 24;
+const cacheFile = () => join(process.env.CORELDRAW_CACHE_DIR || join(homedir(), 'Library/Caches/coreldraw-mcp'), 'font-list.json');
+
+export async function readFontCache(now = Date.now()) {
+  try {
+    const cached = JSON.parse(await readFile(cacheFile(), 'utf8'));
+    const age = now - Date.parse(cached.savedAt);
+    if (!Array.isArray(cached.fonts) || !cached.fonts.length || !cached.fonts.every(font => typeof font === 'string')) return null;
+    if (!(age >= 0 && age < cacheHours * 3600 * 1000)) return null;
+    return cached;
+  } catch { return null; }
+}
+
+export async function writeFontCache(fonts, now = Date.now()) {
+  const file = cacheFile(), temporary = `${file}.${process.pid}.tmp`;
+  const cached = { savedAt: new Date(now).toISOString(), fonts };
+  try {
+    await mkdir(join(file, '..'), { recursive: true, mode: 0o700 });
+    await writeFile(temporary, JSON.stringify(cached), { mode: 0o600 });
+    await rename(temporary, file);
+  } catch (error) { process.stderr.write(`Font cache write failed: ${error.message}\n`); }
+  return cached;
+}
+
+export function filterFonts(all, { query, includeVertical, offset = 0, limit = 200 } = {}) {
+  const q = query?.toLowerCase();
+  const matched = all.filter(font => (includeVertical || font[0] !== '@') && (!q || font.toLowerCase().includes(q)))
+    .sort((a, b) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x < y ? -1 : x > y ? 1 : 0; });
+  return { installedCount: all.length, matchedCount: matched.length, offset, fonts: matched.slice(offset, offset + limit), truncated: offset + limit < matched.length };
+}
 
 const fontInventory = `
 function installedFonts(){
@@ -27,20 +64,10 @@ function installedFonts(){
 }`;
 
 const listBody = `${fontInventory}
-var all=installedFonts(),q=args.query?args.query.toLowerCase():null,matched=[];
-for(var i=0;i<all.length;i++){
-  var f=all[i];
-  if(!args.includeVertical&&f.charAt(0)==='@')continue;
-  if(q&&f.toLowerCase().indexOf(q)<0)continue;
-  matched.push(f);
-}
-matched.sort(function(a,b){var x=a.toLowerCase(),y=b.toLowerCase();return x<y?-1:x>y?1:0;});
-var offset=args.offset||0,limit=args.limit||200;
-return {installedCount:all.length,matchedCount:matched.length,offset:offset,fonts:matched.slice(offset,offset+limit),truncated:offset+limit<matched.length};`;
+return {fonts:installedFonts()};`;
 
 const usedBody = `${fontInventory}
-var installed={},all=installedFonts();
-for(var i=0;i<all.length;i++)installed[all[i].toLowerCase()]=true;
+var inventory=args.readInventory?installedFonts():null;
 var pageNumbers=[];
 if(args.allPages){for(var p=1;p<=Math.min(doc.Pages.Count,100);p++)pageNumbers.push(p);}
 else if(args.pages){pageNumbers=args.pages;}
@@ -48,7 +75,7 @@ else pageNumbers=[doc.ActivePage.Index];
 var fonts={},incomplete=[],visited=0,textObjects=0;
 function note(font,page,shape){
   var key=String(font);
-  if(!fonts[key])fonts[key]={font:key,installed:!!installed[key.toLowerCase()],pages:{},shapeIds:[]};
+  if(!fonts[key])fonts[key]={font:key,pages:{},shapeIds:[]};
   fonts[key].pages[page]=true;
   if(fonts[key].shapeIds.length<50&&fonts[key].shapeIds.indexOf(shape.StaticID)<0)fonts[key].shapeIds.push(shape.StaticID);
 }
@@ -76,18 +103,38 @@ for(var j=0;j<pageNumbers.length;j++){
   if(pageNumbers[j]>doc.Pages.Count)throw new Error('Page '+pageNumbers[j]+' does not exist');
   walk(doc.Pages.Item(pageNumbers[j]).Shapes,pageNumbers[j],0);
 }
-var list=[],missing=[];
-for(var key in fonts){var entry=fonts[key],pages=[];for(var pg in entry.pages)pages.push(Number(pg));entry.pages=pages;list.push(entry);if(!entry.installed)missing.push(entry.font);}
+var list=[];
+for(var key in fonts){var entry=fonts[key],pages=[];for(var pg in entry.pages)pages.push(Number(pg));entry.pages=pages;list.push(entry);}
 list.sort(function(a,b){return a.font<b.font?-1:a.font>b.font?1:0;});
-return {document:describeDocument(doc),pages:pageNumbers,textObjects:textObjects,fonts:list,missing:missing,
-  status:missing.length?'fail':incomplete.length?'unknown':'pass',incomplete:incomplete.slice(0,100),allPagesTruncated:!!args.allPages&&doc.Pages.Count>100};`;
+return {document:describeDocument(doc),pages:pageNumbers,textObjects:textObjects,fonts:list,inventory:inventory,
+  incomplete:incomplete.slice(0,100),allPagesTruncated:!!args.allPages&&doc.Pages.Count>100};`;
 
-export function buildFontOperation(name, args) {
-  // Reading every installed font took about 50 s live, past the 30 s default.
-  if (name === listName) return { mutates: false, label: 'List fonts', body: listBody, timeoutSeconds: 120 };
-  if (name !== usedName) return null;
-  if (args.allPages && args.pages) throw new Error('Use pages or allPages, not both');
-  return { mutates: false, label: 'Document fonts', body: usedBody, timeoutSeconds: 120, finish: confirmMissingFonts };
+// Marks each used font as listed by CorelDRAW or not, from a fresh or cached inventory.
+export function markListedFonts({ inventory, ...result }, installed, cachedAt) {
+  const listed = new Set(installed.map(font => font.toLowerCase()));
+  const fonts = result.fonts.map(font => ({ ...font, installed: listed.has(font.font.toLowerCase()) }));
+  const missing = fonts.filter(font => !font.installed).map(font => font.font);
+  return { ...result, fonts, missing, status: missing.length ? 'fail' : result.incomplete.length ? 'unknown' : 'pass',
+    fontListSource: cachedAt ? `cache from ${cachedAt}` : 'CorelDRAW' };
+}
+
+export async function buildFontOperation(name, args) {
+  if (name !== listName && name !== usedName) return null;
+  const { refresh, ...options } = args;
+  if (name === usedName && options.allPages && options.pages) throw new Error('Use pages or allPages, not both');
+  const cached = refresh ? null : await readFontCache();
+  if (name === listName) {
+    const { document, ...filter } = options;
+    if (cached) return { local: () => ({ ...filterFonts(cached.fonts, filter), source: `cache from ${cached.savedAt}` }) };
+    // Reading every installed font took about 50 s live, past the 30 s default.
+    return { mutates: false, label: 'List fonts', args: options, body: listBody, timeoutSeconds: 120,
+      finish: async result => { await writeFontCache(result.fonts); return { ...filterFonts(result.fonts, filter), source: 'CorelDRAW' }; } };
+  }
+  return { mutates: false, label: 'Document fonts', args: { ...options, readInventory: !cached }, body: usedBody, timeoutSeconds: cached ? 60 : 120,
+    finish: async result => {
+      if (!cached) await writeFontCache(result.inventory);
+      return confirmMissingFonts(markListedFonts(result, cached ? cached.fonts : result.inventory, cached?.savedAt));
+    } };
 }
 
 // CorelDRAW's script font list leaves out some installed fonts. Courier, for example,

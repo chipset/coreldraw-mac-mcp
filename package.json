@@ -1,6 +1,6 @@
 {
   "name": "coreldraw-mcp-macos",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "Local stdio MCP bridge for CorelDRAW on macOS",
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --import ./test/support/isolate.mjs --test test/*.test.mjs",
     "check": "for f in src/*.mjs graphtec/*.mjs examples/*.mjs test/*.mjs; do node --check \"$f\" || exit 1; done",
     "native:consolidation": "node examples/accept-consolidation.mjs",
     "native:production": "node examples/accept-production.mjs",

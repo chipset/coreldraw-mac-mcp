@@ -15,8 +15,11 @@ import { objectLabelTools, buildObjectLabelOperation } from './object-labels.mjs
 import { gangSheetTools, buildGangSheetOperation } from './gang-sheet.mjs';
 import { barcodeTools, buildBarcodeOperation } from './barcode-tool.mjs';
 import { printSettingsTools, buildPrintSettingsOperation } from './print-settings.mjs';
-import { fontTools, buildFontOperation } from './fonts.mjs';
+import { fontTools, buildFontOperation, readFontCache } from './fonts.mjs';
 import { styleTools, buildStyleOperation } from './styles.mjs';
+import { cutContourTools, buildCutContourOperation } from './cut-contour.mjs';
+import { bleedTools, buildBleedOperation } from './sticker-bleed.mjs';
+import { csvTools, buildCsvOperation } from './csv-personalize.mjs';
 
 const coordinate = { type: 'number', minimum: -1000000, maximum: 1000000 };
 const dimension = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
@@ -52,11 +55,18 @@ export const tools = [
   makeTool('coreldraw_create_text', 'Create artistic text on the target document active layer at x/y in document units.', {
     document: documentProperty, ...position, text: { type: 'string', minLength: 1, maxLength: 10000 },
   }, ['x', 'y', 'text']),
+  makeTool('coreldraw_batch', 'Run up to 50 steps in ONE CorelDRAW call instead of one call each (each call costs several seconds of user-interface work). Each step names another tool and its arguments, exactly as you would call it. Steps run in order; by default the batch stops at the first failing step and reports what completed. Each editing step keeps its own Undo group. Save, export, preview, Graphtec, label manifest, status and recovery tools cannot be batched; call them separately.', {
+    steps: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'object', properties: {
+      tool: { type: 'string', minLength: 1, maxLength: 100, description: 'A tool name such as coreldraw_create_rectangle.' },
+      arguments: { type: 'object', description: 'That tool\'s arguments.' },
+    }, required: ['tool'], additionalProperties: false } },
+    stopOnError: { type: 'boolean', description: 'Defaults to true. False runs every step and reports each failure.' },
+  }, ['steps']),
   makeTool('coreldraw_run_javascript', 'Run trusted local JavaScript inside CorelDRAW with host. code is a function body returning JSON. Full native escape hatch: can modify any document or save paths; structured tool target/undo restrictions do not apply. No automatic retries after timeout.', {
     code: { type: 'string', minLength: 1, maxLength: 100000 },
   }, ['code']),
   ...[...editorTools, ...fileTools, ...workflowTools, ...objectOperationTools, ...pageTools, ...inspectionTools,
-    ...advancedArtworkTools, ...advancedStyleTools, ...printProductionTools, ...barcodeTools, ...printSettingsTools, ...fontTools, ...styleTools]
+    ...advancedArtworkTools, ...advancedStyleTools, ...printProductionTools, ...barcodeTools, ...printSettingsTools, ...fontTools, ...styleTools, ...cutContourTools, ...bleedTools, ...csvTools]
     .map(tool => ({...tool,inputSchema:{...tool.inputSchema,properties:{document:documentProperty,...tool.inputSchema.properties}}})),
 ];
 
@@ -114,6 +124,8 @@ export async function buildOperation(name, args = {}) {
     case 'coreldraw_create_rectangle': return {label:'MCP rectangle',code:documentScript(args,`var shape=layer.CreateRectangle2(args.x,args.y,args.width,args.height);return describeShape(shape);`,{mutates:true,label:'MCP rectangle'})};
     case 'coreldraw_create_ellipse': return {label:'MCP ellipse',code:documentScript(args,`var shape=layer.CreateEllipse(args.x,args.y+args.height,args.x+args.width,args.y);return describeShape(shape);`,{mutates:true,label:'MCP ellipse'})};
     case 'coreldraw_create_text': return {label:'MCP text',code:documentScript(args,`var shape=layer.CreateArtisticText(args.x,args.y,args.text);return describeShape(shape);`,{mutates:true,label:'MCP text'})};
+    case 'coreldraw_batch': return buildBatchOperation(args);
+    case 'coreldraw_personalize_from_csv': return buildCsvOperation(name, args, buildOperation);
     case 'coreldraw_run_javascript': {
       try { new vm.Script(`(function(){\n${args.code}\n})`); }
       catch (error) { throw new Error(`Invalid JavaScript: ${error.message}`); }
@@ -124,13 +136,57 @@ export async function buildOperation(name, args = {}) {
   if (lifecycleOperation) return lifecycleOperation;
   const labelOperation = buildObjectLabelOperation(name, args);
   if (labelOperation) return labelOperation;
-  let operation = buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args)
+  const fontOperation = await buildFontOperation(name, args);
+  // Answered from the font cache without contacting CorelDRAW.
+  if (fontOperation?.local) return fontOperation;
+  let operation = fontOperation || await buildCutContourOperation(name, args) || buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args)
     || buildPageOperation(name,args) || buildInspectionOperation(name,args) || buildAdvancedArtworkOperation(name,args)
     || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args) || buildGangSheetOperation(name)
-    || buildBarcodeOperation(name,args) || buildPrintSettingsOperation(name,args) || buildFontOperation(name,args)
-    || buildStyleOperation(name,args);
+    || buildBarcodeOperation(name,args) || buildPrintSettingsOperation(name,args)
+    || buildStyleOperation(name,args) || buildBleedOperation(name,args);
   if (!operation) operation = await buildFileOperation(name,args);
   if (!operation) throw new Error(`Tool is not implemented: ${name}`);
+  if (name === 'coreldraw_production_preflight' && args.checkFonts) {
+    const cached = await readFontCache();
+    if (cached) operation = { ...operation, args: { ...args, fontInventory: cached.fonts } };
+  }
   // A builder may return derived arguments (such as barcode geometry) for the native script.
   return {...operation,code:documentScript(operation.args??args,operation.body,{mutates:operation.mutates,label:operation.label})};
+}
+
+// Operation fields that need their own bridge call or local work around it.
+const unbatchable = ['graphtec', 'graphtecPreflight', 'status', 'recovery', 'objectLabels', 'savePath', 'exportPath', 'preview', 'local'];
+
+async function buildBatchOperation({ steps, stopOnError = true }) {
+  const operations = [];
+  for (const [index, step] of steps.entries()) {
+    if (step.tool === 'coreldraw_batch') throw new Error(`Step ${index + 1}: a batch cannot contain another batch`);
+    let operation;
+    try { operation = await buildOperation(step.tool, step.arguments ?? {}); }
+    catch (error) { throw new Error(`Step ${index + 1} (${step.tool}): ${error.message}`); }
+    const blocked = unbatchable.find(key => operation[key]);
+    if (blocked) throw new Error(`Step ${index + 1} (${step.tool}) cannot run in a batch; call it on its own`);
+    operations.push(operation);
+  }
+  // Each step keeps its own function scope, document lookup and Undo group.
+  const code = `var __steps=[],__failed=false;
+${operations.map((operation, index) => `if(!__failed||!${stopOnError}){try{__steps.push({ok:true,result:(function(){
+${operation.code}
+})()});}
+catch(e){__failed=true;__steps.push({ok:false,error:String(e&&e.message||e)});}}`).join('\n')}
+return {steps:__steps};`;
+  const timeoutSeconds = Math.min(120, Math.max(30, ...operations.map(operation => operation.timeoutSeconds ?? 0)) + 3 * operations.length);
+  const finish = async native => {
+    const results = [];
+    for (const [index, step] of steps.entries()) {
+      const outcome = native?.steps?.[index];
+      if (!outcome) { results.push({ step: index + 1, tool: step.tool, ok: false, skipped: true }); continue; }
+      if (!outcome.ok) { results.push({ step: index + 1, tool: step.tool, ok: false, error: outcome.error }); continue; }
+      const finisher = operations[index].finish;
+      results.push({ step: index + 1, tool: step.tool, ok: true, result: finisher ? await finisher(outcome.result) : outcome.result ?? null });
+    }
+    const completed = results.filter(result => result.ok).length;
+    return { steps: results, completed, total: steps.length, partial: completed !== steps.length };
+  };
+  return { code, label: 'MCP batch', timeoutSeconds, finish };
 }

@@ -11,12 +11,15 @@ const flag = { type: 'boolean' };
 
 // PrnPrintRange values from the CorelDRAW type library.
 export const printRanges = { document: 0, current: 1, selection: 2, pages: 3 };
+// PrnPlaceType values. 0 prints at 100% (As in document); 1 scales the page to the paper.
+export const placements = { 'as-in-document': 0, 'fit-to-page': 1, center: 2 };
 
 export const printSettingsTools = [
-  defineTool(getName, 'Read the print settings of one document: printer, available printers, copies, page range, paper, tiling and printer marks. Never prints. Scripts cannot read the print scale or fit-to-page choice on the Mac, so the result says to check that in the Print dialog.', {
+  defineTool(getName, 'Read the print settings of one document: printer, available printers, copies, page range, paper, placement (As in document = 100%, or Fit to page), tiling and printer marks. Also checks whether the page fits on the paper. Never prints. If CorelDRAW does not report the placement, the result says to check the scale in the Print dialog.', {
     document: documentProperty,
+    page: { type: 'integer', minimum: 1, maximum: 100000, description: 'Page to check against the paper size. Defaults to the active page.' },
   }, [], { readOnly: true }),
-  defineTool(setName, 'Change the print settings of one document, read them back and fail if any value did not stick. Never prints; print from CorelDRAW yourself. The print-and-cut preset prints only the given page, one copy, with tiling, crop marks, registration marks, mirror and invert off, so the cutter registration marks stay where the job expects them. Scripts cannot set the print scale on the Mac: choose "As in document" (100%) in the Print dialog before printing a print-and-cut page.', {
+  defineTool(setName, 'Change the print settings of one document, read them back and fail if any value did not stick. Never prints; print from CorelDRAW yourself. The print-and-cut preset prints only the given page, one copy, at 100% (As in document) where CorelDRAW allows setting it, with tiling, crop marks, registration marks, mirror and invert off, so the cutter registration marks stay where the job expects them. It warns when the page is larger than the paper. If the placement cannot be set, check "As in document" in the Print dialog before printing.', {
     document: documentProperty,
     preset: { type: 'string', enum: ['print-and-cut'], description: 'Needs page.' },
     page: { type: 'integer', minimum: 1, maximum: 100000, description: 'Page to print with the print-and-cut preset.' },
@@ -26,12 +29,13 @@ export const printSettingsTools = [
     printRange: { type: 'string', enum: Object.keys(printRanges) },
     pageRange: { ...pageRange, description: 'Pages such as 1,3-5. Needed when printRange is pages.' },
     tiledPages: flag, cropMarks: flag, registrationMarks: flag,
+    placement: { type: 'string', enum: Object.keys(placements), description: 'as-in-document prints at 100%; fit-to-page scales the page to the paper.' },
   }, ['document'], { destructive: false }),
 ];
 
 // Shared by both tools: turns native settings into plain values.
 const readSettings = `
-var ranges=args.ranges;
+var ranges=args.ranges,placements=args.placements;
 function value(read){try{var v=read();return v===undefined?null:v;}catch(e){return null;}}
 function readSettings(){
   var ps=doc.PrintSettings;
@@ -56,12 +60,35 @@ function readSettings(){
     mirror:prepress?value(function(){return prepress.Mirror;}):null,
     invert:prepress?value(function(){return prepress.Invert;}):null,
     colorMode:options?value(function(){return options.ColorMode;}):null,
-    scale:{readable:false,note:'Print scale and fit-to-page are not exposed to scripts on the Mac. Check "As in document" (100%) in the Print dialog.'}
+    placement:placementName(layout)
   };
+}
+function placementName(layout){
+  var v=layout?value(function(){return layout.Placement;}):null;
+  if(typeof v!=='number')return null;
+  for(var k in placements)if(placements[k]===v)return k;
+  return 'other ('+v+')';
+}
+function scaleReport(settings){
+  if(settings.placement===null)return {readable:false,note:'CorelDRAW did not report the print placement. Check "As in document" (100%) in the Print dialog.'};
+  return {readable:true,placement:settings.placement,printsAt100Percent:settings.placement==='as-in-document',
+    note:settings.placement==='as-in-document'?'Prints at 100%.':settings.placement==='fit-to-page'?'Fit to page scales the page; print-and-cut marks will not match the cut job.':'Placement is not As in document; check the scale in the Print dialog.'};
+}
+// Compares the page with the paper in millimeters, in either orientation.
+function pageFit(settings,number){
+  var pg=number?doc.Pages.Item(number):doc.ActivePage;
+  if(!pg)throw new Error('Page '+number+' does not exist');
+  var mm=function(v){return Math.round(host.ConvertUnits(v,doc.Unit,3)*100)/100;};
+  var w=mm(pg.SizeWidth),h=mm(pg.SizeHeight),pw=settings.paper.widthMm,ph=settings.paper.heightMm;
+  if(typeof pw!=='number'||typeof ph!=='number'||!(pw>0&&ph>0))return {page:pg.Index,pageMm:[w,h],paperMm:null,fits:null,note:'Paper size is unavailable'};
+  var tol=0.5,upright=w<=pw+tol&&h<=ph+tol,turned=w<=ph+tol&&h<=pw+tol,fits=upright||turned;
+  return {page:pg.Index,pageMm:[w,h],paperMm:[pw,ph],fits:fits,needsRotation:!upright&&turned,
+    warning:fits?null:'The page is larger than the paper. Fit to page would shrink it and the cut marks would no longer match; As in document would crop it. Use larger paper or a smaller page.'};
 }`;
 
 const getBody = `${readSettings}
-return {document:describeDocument(doc),printSettings:readSettings()};`;
+var current=readSettings();
+return {document:describeDocument(doc),printSettings:current,scale:scaleReport(current),pageFit:pageFit(current,args.page)};`;
 
 const setBody = `${readSettings}
 var ps=doc.PrintSettings,want=args.settings,before=readSettings();
@@ -81,19 +108,27 @@ if(want.cropMarks!==undefined)pre.CropMarks=want.cropMarks;
 if(want.registrationMarks!==undefined)pre.RegistrationMarks=want.registrationMarks;
 if(want.mirror!==undefined)pre.Mirror=want.mirror;
 if(want.invert!==undefined)pre.Invert=want.invert;
+// The preset asks for 100% only where CorelDRAW exposes placement at all.
+var placementSkipped=false;
+if(want.placement!==undefined){
+  if(args.placementOptional&&before.placement===null){delete want.placement;placementSkipped=true;}
+  else ps.Layout.Placement=placements[want.placement];
+}
 var after=readSettings(),mismatched=[];
 for(var key in want)if(after[key]!==want[key])mismatched.push(key+' is '+JSON.stringify(after[key])+', expected '+JSON.stringify(want[key]));
 if(mismatched.length)throw new Error('Print settings did not stick: '+mismatched.join('; '));
-return {document:describeDocument(doc),before:before,printSettings:after,printed:false};`;
+var fit=pageFit(after,args.page);
+return {document:describeDocument(doc),before:before,printSettings:after,scale:scaleReport(after),pageFit:fit,
+  warnings:[fit.warning,placementSkipped?'CorelDRAW does not let scripts set the placement here; choose As in document (100%) in the Print dialog.':null].filter(function(w){return w;}),printed:false};`;
 
 export function buildPrintSettingsOperation(name, args) {
-  if (name === getName) return { mutates: false, label: 'Read print settings', args: { ...args, ranges: printRanges }, body: getBody, timeoutSeconds: 90 };
+  if (name === getName) return { mutates: false, label: 'Read print settings', args: { ...args, ranges: printRanges, placements }, body: getBody, timeoutSeconds: 90 };
   if (name !== setName) return null;
   const { document, preset, page, ...requested } = args;
   if (preset === undefined && page !== undefined) throw new Error('page is used only with the print-and-cut preset');
   const settings = preset === 'print-and-cut'
     ? { printRange: 'pages', pageRange: String(page ?? fail('The print-and-cut preset needs page')), copies: 1,
-        tiledPages: false, cropMarks: false, registrationMarks: false, mirror: false, invert: false }
+        tiledPages: false, cropMarks: false, registrationMarks: false, mirror: false, invert: false, placement: 'as-in-document' }
     : {};
   for (const [key, value] of Object.entries(requested)) {
     if (preset && key in settings && settings[key] !== value) throw new Error(`${key} conflicts with the print-and-cut preset`);
@@ -101,7 +136,8 @@ export function buildPrintSettingsOperation(name, args) {
   }
   if (!Object.keys(settings).length) throw new Error('Give a preset or at least one setting to change');
   if ((settings.printRange === 'pages') !== (settings.pageRange !== undefined)) throw new Error('pageRange is needed exactly when printRange is pages');
-  return { mutates: true, label: 'MCP print settings', args: { document, settings, ranges: printRanges }, body: setBody, timeoutSeconds: 90 };
+  const placementOptional = preset === 'print-and-cut' && requested.placement === undefined;
+  return { mutates: true, label: 'MCP print settings', args: { document, settings, ranges: printRanges, placements, placementOptional, page }, body: setBody, timeoutSeconds: 90 };
 }
 
 function fail(message) { throw new Error(message); }

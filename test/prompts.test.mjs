@@ -7,8 +7,13 @@ test('every tool a prompt names exists', () => {
   const names = new Set(tools.map(tool => tool.name));
   for (const prompt of prompts) {
     const args = Object.fromEntries(prompt.arguments.map(item => [item.name, 'value']));
-    const text = getPrompt(prompt.name, args).messages[0].content.text;
-    for (const name of text.match(/coreldraw_[a-z_]+/g)) assert.ok(names.has(name), `${prompt.name} names missing tool ${name}`);
+    // personalize_from_list takes records or csv_path, not both; check each form.
+    const variants = prompt.name === 'personalize_from_list'
+      ? [{ ...args, csv_path: undefined }, { ...args, records: undefined }].map(v => JSON.parse(JSON.stringify(v))) : [args];
+    for (const variant of variants) {
+      const text = getPrompt(prompt.name, variant).messages[0].content.text;
+      for (const name of text.match(/coreldraw_[a-z_]+/g)) assert.ok(names.has(name), `${prompt.name} names missing tool ${name}`);
+    }
   }
 });
 

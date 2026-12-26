@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Keep the font cache out of the real ~/Library/Caches.
+const cacheDir = mkdtempSync(join(tmpdir(), 'coreldraw-font-cache-'));
+process.env.CORELDRAW_CACHE_DIR = cacheDir;
 
 import { buildPrintSettingsOperation, printSettingsTools } from '../src/print-settings.mjs';
-import { buildFontOperation } from '../src/fonts.mjs';
+import { buildFontOperation, markListedFonts, readFontCache } from '../src/fonts.mjs';
 import { buildStyleOperation } from '../src/styles.mjs';
 import { buildOperation, tools } from '../src/tools.mjs';
 
@@ -15,18 +22,23 @@ function run(operation, context) {
   })));
 }
 
-const collection = items => ({ Count: items.length, Item: i => items[i - 1] });
+const collection = items => ({ items, Count: items.length, Item: i => items[i - 1] });
 
-function printDoc({ sticky = true } = {}) {
+function printDoc({ sticky = true, placement = true, pageMm = [200, 150] } = {}) {
   const printers = [{ Name: 'Office Laser', Description: 'Laser', Ready: true, ColorEnabled: false }, { Name: 'Roland Print', Description: 'Wide', Ready: true, ColorEnabled: true }];
   const prepress = { CropMarks: true, RegistrationMarks: true, Mirror: false, Invert: false };
   const ps = {
     Printer: printers[0], Copies: 3, Collate: true, PrintRange: 0, PageRange: '1', PaperSize: 1, PaperOrientation: 2,
-    PaperWidth: 215.9, PaperHeight: 279.4, PrintToFile: false, Layout: { PrintTiledPages: true }, Prepress: prepress, Options: { ColorMode: 0 },
+    PaperWidth: 215.9, PaperHeight: 279.4, PrintToFile: false, Layout: placement ? { PrintTiledPages: true, Placement: 1 } : { PrintTiledPages: true }, Prepress: prepress, Options: { ColorMode: 0 },
     PrintOut() { throw new Error('printing must never be called'); },
   };
   if (!sticky) Object.defineProperty(prepress, 'RegistrationMarks', { get: () => true, set() {} });
-  return { host: { Printers: collection(printers) }, doc: { PrintSettings: ps }, ps };
+  // Mac CorelDRAW ignores writes to members it does not expose.
+  if (!placement) Object.defineProperty(ps.Layout, 'Placement', { get: () => undefined, set() {} });
+  // Document units are inches here, so ConvertUnits must be used for the paper check.
+  const pages = [1, 2].map(Index => ({ Index, SizeWidth: pageMm[0] / 25.4, SizeHeight: pageMm[1] / 25.4 }));
+  const host = { Printers: collection(printers), ConvertUnits: (v, from, to) => { assert.deepEqual([from, to], [1, 3]); return v * 25.4; } };
+  return { host, doc: { PrintSettings: ps, Unit: 1, Pages: collection(pages), ActivePage: pages[0] }, ps };
 }
 
 test('print settings never print', () => {
@@ -46,8 +58,30 @@ test('print settings read back printer, range, marks and the scale warning', () 
   assert.deepEqual(s.printers.map(p => p.name), ['Office Laser', 'Roland Print']);
   assert.equal(s.printRange, 'document');
   assert.deepEqual([s.copies, s.tiledPages, s.cropMarks, s.paper.widthMm], [3, true, true, 215.9]);
-  assert.equal(s.scale.readable, false);
-  assert.match(s.scale.note, /As in document/);
+  assert.equal(s.placement, 'fit-to-page');
+  assert.deepEqual([result.scale.readable, result.scale.printsAt100Percent], [true, false]);
+  assert.match(result.scale.note, /cut job/);
+  assert.deepEqual([result.pageFit.fits, result.pageFit.pageMm, result.pageFit.needsRotation], [true, [200, 150], false]);
+});
+
+test('print settings warn when the page is larger than the paper or placement is unknown', () => {
+  const big = printDoc({ pageMm: [300, 200], placement: false });
+  const result = run(buildPrintSettingsOperation('coreldraw_get_print_settings', { page: 2 }), big);
+  assert.equal(result.pageFit.page, 2);
+  assert.equal(result.pageFit.fits, false);
+  assert.match(result.pageFit.warning, /larger than the paper/);
+  assert.equal(result.scale.readable, false);
+  const turned = run(buildPrintSettingsOperation('coreldraw_get_print_settings', {}), printDoc({ pageMm: [250, 200] }));
+  assert.deepEqual([turned.pageFit.fits, turned.pageFit.needsRotation], [true, true]);
+});
+
+test('print-and-cut preset skips placement with a warning when CorelDRAW does not expose it', () => {
+  const { host, doc } = printDoc({ placement: false });
+  const result = run(buildPrintSettingsOperation('coreldraw_set_print_settings', { document: 'name:Art', preset: 'print-and-cut', page: 1 }), { host, doc });
+  assert.match(result.warnings.join(' '), /Print dialog/);
+  assert.equal(result.scale.readable, false);
+  const asked = buildPrintSettingsOperation('coreldraw_set_print_settings', { document: 'name:Art', placement: 'as-in-document' });
+  assert.throws(() => run(asked, printDoc({ placement: false })), /did not stick: placement/);
 });
 
 test('print-and-cut preset sets one page, one copy and no tiling or marks, then verifies', () => {
@@ -61,6 +95,9 @@ test('print-and-cut preset sets one page, one copy and no tiling or marks, then 
   assert.deepEqual([ps.Prepress.CropMarks, ps.Prepress.RegistrationMarks, ps.Prepress.Mirror], [false, false, false]);
   assert.equal(result.before.copies, 3);
   assert.equal(result.printSettings.printRange, 'pages');
+  assert.equal(ps.Layout.Placement, 0);
+  assert.equal(result.scale.printsAt100Percent, true);
+  assert.deepEqual(result.warnings, []);
 });
 
 test('print settings fail when a value does not stick or the printer is unknown', () => {
@@ -86,33 +123,68 @@ const fontHost = collection(['Helvetica', 'Arial', '@PingFang SC', 'Avenir Next'
 const text = (id, fonts, mainFont = fonts[0]) => ({ StaticID: id, Type: 6, Text: { Story: { Font: mainFont,
   Characters: collection(fonts.map(Font => ({ Font }))) } } });
 
-test('font list filters, hides vertical variants and pages', () => {
-  const operation = buildFontOperation('coreldraw_list_fonts', {});
-  let result = run(operation, { host: { FontList: fontHost }, args: { query: 'ari' } });
+test('font list reads CorelDRAW once, then answers from the cache', async () => {
+  const fresh = await buildFontOperation('coreldraw_list_fonts', { query: 'ari' });
+  assert.equal(fresh.local, undefined);
+  const native = run(fresh, { host: { FontList: fontHost }, args: {} });
+  let result = await fresh.finish(native);
   assert.deepEqual(result.fonts, ['Arial', 'arial black']);
-  result = run(operation, { host: { FontList: fontHost }, args: { includeVertical: true, offset: 1, limit: 2 } });
+  assert.equal(result.source, 'CorelDRAW');
+  assert.deepEqual((await readFontCache()).fonts, fontHost.items);
+  const cached = await buildFontOperation('coreldraw_list_fonts', { includeVertical: true, offset: 1, limit: 2 });
+  result = cached.local();
   assert.deepEqual(result.fonts, ['Arial', 'arial black']);
   assert.equal(result.truncated, true);
   assert.equal(result.installedCount, 5);
+  assert.match(result.source, /^cache from /);
+  assert.equal((await buildFontOperation('coreldraw_list_fonts', { refresh: true })).local, undefined);
 });
 
-test('document fonts reads mixed-font text in groups and flags missing fonts', () => {
+test('an old or damaged font cache is ignored', async () => {
+  const file = join(cacheDir, 'font-list.json');
+  writeFileSync(file, JSON.stringify({ savedAt: new Date(Date.now() - 25 * 3600e3).toISOString(), fonts: ['Arial'] }));
+  assert.equal(await readFontCache(), null);
+  writeFileSync(file, '{not json');
+  assert.equal(await readFontCache(), null);
+  writeFileSync(file, JSON.stringify({ savedAt: new Date().toISOString(), fonts: [] }));
+  assert.equal(await readFontCache(), null);
+});
+
+test('document fonts reads mixed-font text in groups and flags missing fonts', async () => {
   const group = { StaticID: 9, Type: 7, Shapes: collection([text(4, ['Helvetica', 'Helvetica', 'Brand Sans', 'Helvetica'])]) };
   const page = { Shapes: collection([text(3, ['Arial']), group, { StaticID: 5, Type: 3 }]) };
   const doc = { Pages: collection([page]), ActivePage: { Index: 1 } };
-  const operation = buildFontOperation('coreldraw_document_fonts', { document: 'name:Art' });
-  const result = run(operation, { host: { FontList: fontHost }, doc, args: {} });
+  writeFileSync(join(cacheDir, 'font-list.json'), '{}');
+  const operation = await buildFontOperation('coreldraw_document_fonts', { document: 'name:Art' });
+  assert.equal(operation.args.readInventory, true);
+  const native = run(operation, { host: { FontList: fontHost }, doc });
+  assert.deepEqual(native.inventory, fontHost.items);
+  const result = markListedFonts(native, native.inventory);
+  assert.equal(result.inventory, undefined);
   assert.deepEqual(result.fonts.map(f => [f.font, f.installed, f.shapeIds]), [['Arial', true, [3]], ['Brand Sans', false, [4]], ['Helvetica', true, [4]]]);
   assert.deepEqual(result.missing, ['Brand Sans']);
   assert.equal(result.status, 'fail');
   assert.equal(result.textObjects, 2);
-  assert.throws(() => buildFontOperation('coreldraw_document_fonts', { allPages: true, pages: [1] }), /not both/);
+  await assert.rejects(buildFontOperation('coreldraw_document_fonts', { allPages: true, pages: [1] }), /not both/);
 });
 
-test('document fonts falls back to the main font and reports it as incomplete', () => {
+test('document fonts skips the slow font list read when the cache is fresh', async () => {
+  writeFileSync(join(cacheDir, 'font-list.json'), JSON.stringify({ savedAt: new Date().toISOString(), fonts: ['Arial'] }));
+  const operation = await buildFontOperation('coreldraw_document_fonts', {});
+  assert.equal(operation.args.readInventory, false);
+  const doc = { Pages: collection([{ Shapes: collection([text(3, ['arial'])]) }]), ActivePage: { Index: 1 } };
+  const native = run(operation, { host: { get FontList() { throw new Error('font list must not be read'); } }, doc });
+  assert.equal(native.inventory, null);
+  const result = await operation.finish(native);
+  assert.equal(result.status, 'pass');
+  assert.match(result.fontListSource, /^cache from /);
+});
+
+test('document fonts falls back to the main font and reports it as incomplete', async () => {
   const shape = { StaticID: 7, Type: 6, Text: { Story: { Font: 'Arial', get Characters() { throw new Error('unsupported'); } } } };
   const doc = { Pages: collection([{ Shapes: collection([shape]) }]), ActivePage: { Index: 1 } };
-  const result = run(buildFontOperation('coreldraw_document_fonts', {}), { host: { FontList: fontHost }, doc, args: {} });
+  const native = run(await buildFontOperation('coreldraw_document_fonts', {}), { host: { FontList: fontHost }, doc, args: {} });
+  const result = markListedFonts(native, fontHost.items);
   assert.equal(result.status, 'unknown');
   assert.match(result.incomplete[0].reason, /only the main font/);
 });
@@ -120,7 +192,7 @@ test('document fonts falls back to the main font and reports it as incomplete', 
 function styleSheet() {
   const styles = [{ Name: '~export~' }, { Name: 'Brand Fill', DisplayName: 'Brand Fill', IsStyleSet: false, BasedOn: null, CategoryName: 'fill' }];
   const sets = [{ Name: 'Heading Set', IsStyleSet: true, BasedOn: null }];
-  const colors = [{ Name: 'Brand Blue', HexValue: '#143CC8' }];
+  const colors = [{ Name: 'Brand Blue', HexValue: '#143CC8', PaletteIdentifier: 'doc-palette' }];
   const calls = [];
   const sheet = {
     AllStyles: collection(styles), StyleSets: collection(sets), get AllColorStyles() { return collection(colors); },
@@ -137,10 +209,10 @@ test('style listing hides internal styles and includes sets and color styles', (
   const result = run(buildStyleOperation('coreldraw_list_styles', {}), { doc: { StyleSheet: sheet }, args: {} });
   assert.deepEqual(result.styles.map(s => [s.name, s.category]), [['Brand Fill', 'fill']]);
   assert.deepEqual(result.styleSets.map(s => s.name), ['Heading Set']);
-  assert.deepEqual(result.colorStyles, [{ name: 'Brand Blue', color: '#143CC8' }]);
+  assert.deepEqual(result.colorStyles, [{ index: 1, name: 'Brand Blue', color: '#143CC8' }]);
   const methodName = { Name: { not: 'a string' }, HexValue: '#000000' };
   const unnamed = run(buildStyleOperation('coreldraw_list_styles', {}), { doc: { StyleSheet: { AllStyles: collection([]), AllColorStyles: collection([methodName]) } }, args: {} });
-  assert.deepEqual(unnamed.colorStyles, [{ name: null, color: '#000000' }]);
+  assert.deepEqual(unnamed.colorStyles, [{ index: 1, name: null, color: '#000000' }]);
 });
 
 test('styles are created from a shape with lowercase kinds and refuse duplicate names', () => {
@@ -176,6 +248,28 @@ test('color styles are added once and verified by count', () => {
   assert.throws(() => run(operation, { doc: { StyleSheet: sheet }, color, args: { name: 'Brand Blue', color: '#000000' } }), /already exists/);
 });
 
+test('color styles are applied by name or position and checked on each shape', () => {
+  const { sheet } = styleSheet();
+  const fillShape = { StaticID: 1, Fill: { ApplyUniformFill(c) { this.UniformColor = { ...c, PaletteIdentifier: 'doc-palette' }; } }, Outline: { Type: 0 } };
+  const outlined = { StaticID: 2, Fill: {}, Outline: { Type: 1, Color: { HexValue: '#000000' } } };
+  const shapes = { 1: fillShape, 2: outlined };
+  const context = args => ({ doc: { StyleSheet: sheet }, getShape: id => shapes[id], args });
+  const operation = buildStyleOperation('coreldraw_apply_color_style', { name: 'Brand Blue' });
+  const result = run(operation, context({ name: 'Brand Blue', target: 'fill', ids: [1] }));
+  assert.deepEqual(result.colorStyle, { index: 1, name: 'Brand Blue', color: '#143CC8' });
+  assert.equal(fillShape.Fill.UniformColor.HexValue, '#143CC8');
+  assert.equal(result.shapes[0].linked, true);
+  run(operation, context({ index: 1, target: 'outline', ids: [2] }));
+  assert.equal(outlined.Outline.Color.HexValue, '#143CC8');
+  assert.throws(() => run(operation, context({ index: 1, target: 'outline', ids: [1] })), /no outline/);
+  assert.throws(() => run(operation, context({ index: 5, target: 'fill', ids: [1] })), /only 1 color styles/);
+  assert.throws(() => run(operation, context({ name: 'Nope', target: 'fill', ids: [1] })), /by index/);
+  const stubborn = { StaticID: 3, Fill: { UniformColor: { HexValue: '#FFFFFF' }, ApplyUniformFill() {} } };
+  shapes[3] = stubborn;
+  assert.throws(() => run(operation, context({ index: 1, target: 'fill', ids: [3] })), /do not show the color style color/);
+  assert.throws(() => buildStyleOperation('coreldraw_apply_color_style', { name: 'a', index: 1 }), /exactly one/);
+});
+
 test('new production tools are registered and build full native scripts', async () => {
   for (const name of ['coreldraw_get_print_settings', 'coreldraw_set_print_settings', 'coreldraw_list_fonts', 'coreldraw_document_fonts',
     'coreldraw_list_styles', 'coreldraw_create_style', 'coreldraw_apply_style', 'coreldraw_create_color_style']) {
@@ -189,7 +283,7 @@ test('new production tools are registered and build full native scripts', async 
 
 test('slow production tools ask for a longer timeout', async () => {
   for (const [name, args, seconds] of [
-    ['coreldraw_list_fonts', {}, 120], ['coreldraw_document_fonts', {}, 120],
+    ['coreldraw_list_fonts', { refresh: true }, 120], ['coreldraw_document_fonts', { refresh: true }, 120],
     ['coreldraw_get_print_settings', {}, 90], ['coreldraw_list_styles', {}, 90],
     ['coreldraw_create_barcode', { type: 'qr', data: 'x', x: 0, y: 0, width: 20 }, 90],
   ]) assert.equal((await buildOperation(name, args)).timeoutSeconds, seconds, name);
