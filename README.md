@@ -1,10 +1,15 @@
 # CorelDRAW MCP for macOS
 
-A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **72 tools**.
+A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **81 tools**.
+
+**New in 0.6.0:** QR codes and barcodes, TIFF/JPEG/EPS/DXF export, print settings with a print-and-cut preset (it never prints), missing-font checks, object and color styles, Graphtec weeding and cut ordering, an activity log, progress updates and workflow prompts. Start with the **[production guide](docs/production-guide.md)**: it shows what to ask your assistant and the exact tool call for each feature.
 
 The server uses Node.js built-ins and a small Swift Accessibility helper to run JavaScript through CorelDRAW's Scripts inspector. Your MCP client starts it on demand over **stdio**; there is no web service to deploy or listening port to configure.
 
 ## Graphtec print-and-cut
+
+Version 0.6.0 adds weeding boxes and lines, nearest-path cut ordering and overcut; see [Cutting options](docs/graphtec-print-cut.md#cutting-options).
+
 
 Version 0.4.0 adds a **Graphtec Sender** Mac app and CorelDRAW registration-mark
 preparation. It copies artwork to a new page, adds printable Type 2 marks, and keeps
@@ -23,6 +28,15 @@ still needs physical pen-test validation. Socket delivery does not establish cut
 completion. No Illustrator or CM5 dependency is required. Read the
 [workflow and first-use checks](docs/graphtec-print-cut.md) and
 [sender app guide](sender/README.md) before sending a job.
+
+## Updating
+
+After pulling a new version, rebuild both native pieces, then restart or reconnect your MCP client:
+
+```sh
+./scripts/build-native.sh
+./scripts/build-sender.sh "$HOME/Applications/Graphtec Sender.app"
+```
 
 ## Requirements
 
