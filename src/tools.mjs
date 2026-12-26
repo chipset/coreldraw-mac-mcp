@@ -23,9 +23,13 @@ const makeTool = (name, description, properties = {}, required = [], readOnly = 
 export const tools = [
   makeTool('coreldraw_status', 'Inspect CorelDRAW, Accessibility permission, and the Scripts inspector at the moment of the check. When visible through Accessibility, reports a covering application or a modal dialog. Does not launch or activate CorelDRAW or change its UI.', {}, [], true),
   makeTool('coreldraw_recover_bridge', 'Clear a pending script recovery record after inspecting any affected drawing and quitting CorelDRAW. The native helper refuses while CorelDRAW is running. This does not replay the previous script or start CorelDRAW.'),
-  makeTool('coreldraw_prepare_graphtec_job', 'Copy the source page printable artwork and a named closed-curve cut layer to a NEW page with printable Graphtec Type 2 marks and nonprinting cut paths; write a new JSON job for Graphtec Sender. Does not contact or move the cutter. Manual four-point panel alignment and matching GP-GL settings are required before sending.', {
+  makeTool('coreldraw_prepare_graphtec_job', 'Copy the source page printable artwork and a named closed-curve cut layer to a NEW page with printable Graphtec Type 2 marks and nonprinting cut paths; write a new JSON job for Graphtec Sender. Optional cut order, overcut and weed box/lines are stored in the job (they are cut by the cutter, not drawn in CorelDRAW). Does not contact or move the cutter. Manual four-point panel alignment and matching GP-GL settings are required before sending.', {
     document:documentProperty,outputPath:{type:'string',minLength:1,maxLength:4096},cutLayer:{type:'string',minLength:1,maxLength:255},
     sheetWidthMm:dimension,sheetHeightMm:dimension,lengthMm:{type:'number',minimum:5,maximum:20},thicknessMm:{type:'number',minimum:.3,maximum:1},gapMm:{type:'number',minimum:0,maximum:1000},name:{type:'string',minLength:1,maxLength:200},
+    cutOrder:{type:'string',enum:['source','nearest'],description:'source keeps the document order; nearest reduces pen-up travel starting from P1. Weeding is always cut last.'},
+    overcutMm:{type:'number',minimum:0,maximum:2,description:'Extra distance cut past the start of each closed path so it fully closes.'},
+    weedMarginMm:{type:'number',minimum:0.5,maximum:100,description:'Add a weed box this far outside the artwork. Must stay 6 mm clear of the marks: at most gap minus mark length minus half the mark thickness minus 6 (3.75 mm with defaults).'},
+    weedLines:{type:'boolean',description:'Also cut straight weed lines through full-width gaps between designs. Requires weedMarginMm.'},
   },['document','outputPath']),
   makeTool('coreldraw_preflight_graphtec_job', 'Validate a saved Graphtec job and its quantized GP-GL plot bounds at the selected panel step. Reads only the local job file. Reports geometry and rounding evidence, without contacting the cutter.', {
     path: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^/' },

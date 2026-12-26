@@ -201,7 +201,7 @@ export async function captureCorel(bridge, args = {}, { signal, onProgress } = {
 export async function prepareCorel(bridge, args = {}, { signal, onProgress } = {}) {
   const capture = await captureCorel(bridge,args,{ signal, onProgress });
   signal?.throwIfAborted();
-  const options = Object.fromEntries(['sheetWidthMm','sheetHeightMm','lengthMm','thicknessMm','gapMm','name'].filter(key => args[key] !== undefined).map(key => [key,args[key]]));
+  const options = Object.fromEntries(['sheetWidthMm','sheetHeightMm','lengthMm','thicknessMm','gapMm','name','cutOrder','overcutMm','weedMarginMm','weedLines'].filter(key => args[key] !== undefined).map(key => [key,args[key]]));
   const job = validateJob(createJob(capture,options));
   const operation = buildApplyOperation(capture,job);
   signal?.throwIfAborted();

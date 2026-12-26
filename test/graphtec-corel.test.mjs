@@ -137,3 +137,10 @@ test('completed native mutation retains its job when cancellation arrives after 
   const result=await prepareCorel(bridge,{document:'name:target'},{signal:controller.signal});
   assert.equal(result.native.pageIndex,2);assert.equal(result.job.format,'graphtec-print-cut');assert.equal(f.pages.length,2);
 });
+test('prepare passes cut order, overcut and weeding into a version 2 job and reports progress',async()=>{
+  const f=fixture(),stages=[],bridge={async run(code,{onProgress}={}){onProgress?.('Running in CorelDRAW');return plain(vm.runInNewContext(`(function(){${code}\n})()`,{host:f.host}));}};
+  const result=await prepareCorel(bridge,{document:'name:target',sheetWidthMm:200,sheetHeightMm:250,cutOrder:'nearest',overcutMm:0.5,weedMarginMm:2},{onProgress:stage=>stages.push(stage)});
+  assert.equal(result.job.version,2);
+  assert.deepEqual([result.job.cut.order,result.job.cut.overcutMm,result.job.cut.weed.marginMm],['nearest',0.5,2]);
+  assert.deepEqual(stages,['Reading source artwork and cut paths','Running in CorelDRAW','Creating the print-and-cut page','Running in CorelDRAW']);
+});

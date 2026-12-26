@@ -4,6 +4,10 @@ const EPS = 1e-7;
 const MAX_COORD = 1_000_000;
 const MAX_BYTES = 2 * 1024 * 1024;
 const STEPS = [0.1, 0.05, 0.025, 0.01];
+const CUT_ORDERS = ['source', 'nearest'];
+const MAX_WEED_LINES = 200;
+// Narrower gaps between designs are left alone rather than cut through.
+const MIN_GUTTER_MM = 1;
 const clean = value => Number(value.toFixed(9));
 const fail = message => { throw new Error(`Invalid Graphtec job: ${message}`); };
 const same = (a, b) => Math.abs(a - b) <= EPS;
@@ -157,9 +161,86 @@ function paths(value, art, frame) {
   return count;
 }
 
+// Version 2 jobs add cut ordering, overcut and an optional weed box with gutter lines.
+// The weed geometry is derived from the artwork and cut paths, and validation re-derives it.
+function weedMarginLimit(registration) {
+  // Keep the weed box corner outside each mark's blanked scan area.
+  return registration.gapMm - registration.lengthMm - registration.thicknessMm / 2 - 6;
+}
+
+function pathBox(points) {
+  return {
+    left: Math.min(...points.map(p => p.x)), right: Math.max(...points.map(p => p.x)),
+    bottom: Math.min(...points.map(p => p.y)), top: Math.max(...points.map(p => p.y)),
+  };
+}
+
+// A line through a gap in the designs' projection onto one axis crosses no design.
+function gutterLines(paths, box) {
+  const boxes = paths.map(path => pathBox(path.points));
+  const lines = [];
+  for (const [low, high, vertical] of [['left', 'right', true], ['bottom', 'top', false]]) {
+    const intervals = boxes.map(b => [b[low], b[high]]).sort((a, b) => a[0] - b[0]);
+    let end = intervals[0][1];
+    for (const [start, stop] of intervals.slice(1)) {
+      if (start - end >= MIN_GUTTER_MM) {
+        const at = clean((end + start) / 2);
+        lines.push({ points: vertical
+          ? [{ x: at, y: box.bottom }, { x: at, y: box.top }]
+          : [{ x: box.left, y: at }, { x: box.right, y: at }] });
+      }
+      end = Math.max(end, stop);
+    }
+  }
+  if (lines.length > MAX_WEED_LINES) fail(`weed lines exceed ${MAX_WEED_LINES}`);
+  return lines;
+}
+
+function weedGeometry(marginMm, withLines, art, paths) {
+  const box = {
+    left: clean(art.x - marginMm), bottom: clean(art.y - marginMm),
+    right: clean(art.x + art.width + marginMm), top: clean(art.y + art.height + marginMm),
+  };
+  return { marginMm, gutterLines: withLines, box, lines: withLines ? gutterLines(paths, box) : [] };
+}
+
+function checkCutSettings(order, overcutMm, marginMm, registration) {
+  if (!CUT_ORDERS.includes(order)) fail('cut order must be source or nearest');
+  number(overcutMm, 'overcut', 0, 2);
+  if (marginMm === undefined) return;
+  const limit = weedMarginLimit(registration);
+  if (limit < 0.5) fail('weed box needs a registration gap at least 6.5 mm wider than the mark length plus half its thickness');
+  number(marginMm, 'weed box margin', 0.5, clean(limit));
+}
+
+function cutSettings(options, registration, art, paths) {
+  if (['cutOrder', 'overcutMm', 'weedMarginMm', 'weedLines'].every(key => options[key] === undefined)) return undefined;
+  const order = options.cutOrder ?? 'source', overcutMm = options.overcutMm ?? 0, marginMm = options.weedMarginMm;
+  if (options.weedLines !== undefined && typeof options.weedLines !== 'boolean') fail('weed lines must be true or false');
+  if (options.weedLines && marginMm === undefined) fail('weed lines require a weed box margin');
+  checkCutSettings(order, overcutMm, marginMm, registration);
+  return { order, overcutMm, weed: marginMm === undefined ? null : weedGeometry(marginMm, options.weedLines === true, art, paths) };
+}
+
+function validateCut(cut, job) {
+  record(cut, ['order', 'overcutMm', 'weed'], 'cut');
+  if (cut.weed !== null) record(cut.weed, ['marginMm', 'gutterLines', 'box', 'lines'], 'weed');
+  if (cut.weed !== null && typeof cut.weed.gutterLines !== 'boolean') fail('weed.gutterLines must be true or false');
+  checkCutSettings(cut.order, cut.overcutMm, cut.weed?.marginMm, job.registration);
+  if (cut.weed === null) return;
+  const expected = weedGeometry(cut.weed.marginMm, cut.weed.gutterLines, job.artworkBounds, job.paths);
+  assertExpected(cut.weed.box, expected.box, 'weed box');
+  if (!Array.isArray(cut.weed.lines) || cut.weed.lines.length !== expected.lines.length) fail('weed lines do not match the cut paths');
+  cut.weed.lines.forEach((line, i) => {
+    record(line, ['points'], 'weed line');
+    if (!Array.isArray(line.points) || line.points.length !== 2) fail('each weed line needs two points');
+    line.points.forEach((point, j) => assertExpected(point, expected.lines[i].points[j], `weed line ${i + 1} point ${j + 1}`));
+  });
+}
+
 export function createJob(capture, options = {}) {
   if (!capture || typeof capture !== 'object') fail('capture must be an object');
-  record(options, ['sheetWidthMm', 'sheetHeightMm', 'lengthMm', 'thicknessMm', 'gapMm', 'name'], 'options');
+  record(options, ['sheetWidthMm', 'sheetHeightMm', 'lengthMm', 'thicknessMm', 'gapMm', 'name', 'cutOrder', 'overcutMm', 'weedMarginMm', 'weedLines'], 'options');
   bounds(capture.boundsMm, 'capture bounds');
   paths(capture.paths, capture.boundsMm);
   source(capture.source);
@@ -175,10 +256,12 @@ export function createJob(capture, options = {}) {
     width: capture.boundsMm.width, height: capture.boundsMm.height,
   };
   const placement = { dxMm: clean(artworkBounds.x - capture.boundsMm.x), dyMm: clean(artworkBounds.y - capture.boundsMm.y) };
+  const placed = capture.paths.map(path => ({ sourceId: path.sourceId, closed: true, points: path.points.map(p => ({ x: clean(p.x + placement.dxMm), y: clean(p.y + placement.dyMm) })) }));
+  const cut = cutSettings(options, registration, artworkBounds, placed);
   const job = {
-    format: 'graphtec-print-cut', version: 1, name: options.name ?? 'Graphtec print-and-cut', model: 'CE8000',
-    sheet, registration, placement, artworkBounds,
-    paths: capture.paths.map(path => ({ sourceId: path.sourceId, closed: true, points: path.points.map(p => ({ x: clean(p.x + placement.dxMm), y: clean(p.y + placement.dyMm) })) })),
+    format: 'graphtec-print-cut', version: cut ? 2 : 1, name: options.name ?? 'Graphtec print-and-cut', model: 'CE8000',
+    sheet, registration, placement, artworkBounds, paths: placed,
+    ...(cut ? { cut } : {}),
     source: structuredClone(capture.source),
   };
   return validateJob(job);
@@ -186,8 +269,10 @@ export function createJob(capture, options = {}) {
 
 export function validateJob(job) {
   checkJSON(job);
-  record(job, ['format', 'version', 'name', 'model', 'sheet', 'registration', 'placement', 'artworkBounds', 'paths', 'source'], 'job');
-  if (job.format !== 'graphtec-print-cut' || job.version !== 1 || job.model !== 'CE8000') fail('unsupported format, version or cutter model');
+  const fields = ['format', 'version', 'name', 'model', 'sheet', 'registration', 'placement', 'artworkBounds', 'paths', 'source'];
+  record(job, job.version === 2 ? [...fields, 'cut'] : fields, 'job');
+  if (job.format !== 'graphtec-print-cut' || ![1, 2].includes(job.version) || job.model !== 'CE8000') fail('unsupported format, version or cutter model');
+  if (job.version === 2 && !Object.hasOwn(job, 'cut')) fail('version 2 jobs require cut settings');
   text(job.name, 'job name');
   record(job.sheet, ['widthMm', 'heightMm'], 'sheet');
   number(job.sheet.widthMm, 'sheet width', 1, 50_000); number(job.sheet.heightMm, 'sheet height', 1, 50_000);
@@ -211,40 +296,116 @@ export function validateJob(job) {
   record(job.placement, ['dxMm', 'dyMm'], 'placement');
   number(job.placement.dxMm, 'placement dx'); number(job.placement.dyMm, 'placement dy');
   paths(job.paths, job.artworkBounds, r.frame);
+  if (job.version === 2) validateCut(job.cut, job);
   source(job.source);
   return job;
+}
+
+function boxCorners(box) {
+  return [{ x: box.left, y: box.bottom }, { x: box.right, y: box.bottom }, { x: box.right, y: box.top }, { x: box.left, y: box.top }];
+}
+
+// Weeding cuts always follow the designs so the sheet stays whole while designs are cut.
+function cutStrokes(job, cut) {
+  const groups = [
+    job.paths.map(path => ({ points: path.points, closed: true, weed: false })),
+    (cut.weed?.lines ?? []).map(line => ({ points: line.points, closed: false, weed: true })),
+    cut.weed ? [{ points: boxCorners(cut.weed.box), closed: true, weed: true }] : [],
+  ];
+  if (cut.order === 'source') return groups.flat();
+  // Greedy nearest neighbour from P1, also choosing where each closed path starts
+  // and which end of each weed line to start from.
+  let at = job.registration.points[0];
+  const ordered = [];
+  for (const group of groups) {
+    const remaining = [...group];
+    while (remaining.length) {
+      let best;
+      remaining.forEach((stroke, index) => {
+        const starts = stroke.closed ? stroke.points.map((_, i) => i) : [0, stroke.points.length - 1];
+        for (const start of starts) {
+          const distance = Math.hypot(stroke.points[start].x - at.x, stroke.points[start].y - at.y);
+          if (!best || distance < best.distance - EPS) best = { distance, index, start };
+        }
+      });
+      const [stroke] = remaining.splice(best.index, 1);
+      const points = stroke.closed
+        ? [...stroke.points.slice(best.start), ...stroke.points.slice(0, best.start)]
+        : best.start ? [...stroke.points].reverse() : stroke.points;
+      ordered.push({ ...stroke, points });
+      at = stroke.closed ? points[0] : points.at(-1);
+    }
+  }
+  return ordered;
+}
+
+// Continue past the start of a closed path so the cut fully closes.
+function overcutPoints(points, distance) {
+  const extra = [];
+  let remaining = distance;
+  for (let i = 0; i < points.length && remaining > EPS; i++) {
+    const a = points[i], b = points[(i + 1) % points.length];
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    if (length >= remaining) {
+      const t = remaining / length;
+      extra.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+      remaining = 0;
+    } else {
+      extra.push(b);
+      remaining -= length;
+    }
+  }
+  return extra;
 }
 
 export function encodeGPGL(job, { stepMm = 0.025 } = {}) {
   validateJob(job);
   if (!STEPS.includes(stepMm)) fail('panel step must be 0.1, 0.05, 0.025 or 0.01 mm');
+  const cut = job.cut ?? { order: 'source', overcutMm: 0, weed: null };
   const origin = job.registration.points[0];
   const commands = [];
-  let pointCount = 0;
   let feedMin = Infinity, feedMax = -Infinity, crossfeedMin = Infinity, crossfeedMax = -Infinity;
-  let maxAxisRoundingMm = 0;
-  for (const path of job.paths) {
-    pointCount += path.points.length;
-    const vertices = path.points.map(p => {
-      const feed = p.y - origin.y, crossfeed = origin.x - p.x;
-      const x = Math.round(feed / stepMm), y = Math.round(crossfeed / stepMm);
-      feedMin = Math.min(feedMin, x);
-      feedMax = Math.max(feedMax, x);
-      crossfeedMin = Math.min(crossfeedMin, y);
-      crossfeedMax = Math.max(crossfeedMax, y);
-      maxAxisRoundingMm = Math.max(maxAxisRoundingMm, Math.abs(x * stepMm - feed), Math.abs(y * stepMm - crossfeed));
-      return { x, y };
-    });
-    while (vertices.length > 1 && vertices.at(-1).x === vertices[0].x && vertices.at(-1).y === vertices[0].y) vertices.pop();
+  let maxAxisRoundingMm = 0, penUpTravelMm = 0, at = origin;
+  const quantize = p => {
+    const feed = p.y - origin.y, crossfeed = origin.x - p.x;
+    const x = Math.round(feed / stepMm), y = Math.round(crossfeed / stepMm);
+    feedMin = Math.min(feedMin, x);
+    feedMax = Math.max(feedMax, x);
+    crossfeedMin = Math.min(crossfeedMin, y);
+    crossfeedMax = Math.max(crossfeedMax, y);
+    maxAxisRoundingMm = Math.max(maxAxisRoundingMm, Math.abs(x * stepMm - feed), Math.abs(y * stepMm - crossfeed));
+    return { x, y };
+  };
+  const pair = p => `${p.x},${p.y}\x03`;
+  const sameStep = (a, b) => a.x === b.x && a.y === b.y;
+  for (const stroke of cutStrokes(job, cut)) {
+    penUpTravelMm += Math.hypot(stroke.points[0].x - at.x, stroke.points[0].y - at.y);
+    const vertices = stroke.points.map(quantize);
+    if (!stroke.closed) {
+      if (sameStep(vertices[0], vertices[1])) fail('weed line becomes degenerate at the selected panel step');
+      commands.push(`M${pair(vertices[0])}`, `D${pair(vertices[1])}`, `M${pair(vertices[1])}`);
+      at = stroke.points[1];
+      continue;
+    }
+    while (vertices.length > 1 && sameStep(vertices.at(-1), vertices[0])) vertices.pop();
     if (!nondegenerate(vertices)) fail('cut path becomes degenerate at the selected panel step');
-    const pair = p => `${p.x},${p.y}\x03`;
     commands.push(`M${pair(vertices[0])}`);
     for (const point of vertices.slice(1)) commands.push(`D${pair(point)}`);
-    commands.push(`D${pair(vertices[0])}`, `M${pair(vertices[0])}`);
+    commands.push(`D${pair(vertices[0])}`);
+    let last = vertices[0];
+    for (const point of cut.overcutMm ? overcutPoints(stroke.points, cut.overcutMm).map(quantize) : []) {
+      if (sameStep(point, last)) continue;
+      commands.push(`D${pair(point)}`);
+      last = point;
+    }
+    commands.push(`M${pair(last)}`);
+    at = stroke.points[0];
   }
   const data = Buffer.from(commands.join(''), 'ascii');
   return {
-    data, bytes: data.length, pointCount, pathCount: job.paths.length, stepMm,
+    data, bytes: data.length, pointCount: job.paths.reduce((count, path) => count + path.points.length, 0),
+    pathCount: job.paths.length, weedPathCount: cut.weed ? cut.weed.lines.length + 1 : 0,
+    cutOrder: cut.order, overcutMm: cut.overcutMm, penUpTravelMm: clean(penUpTravelMm), stepMm,
     nominalFeedMm: clean(job.registration.frame.top - job.registration.frame.bottom),
     nominalCrossfeedMm: clean(job.registration.frame.right - job.registration.frame.left),
     plottedBoundsMm: {
@@ -302,7 +463,9 @@ export function renderJobSVG(job) {
   const height = job.sheet.heightMm;
   const blanks = job.registration.blankingRects.map(r => `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" fill="white"/>`).join('');
   const cuts = job.paths.map(p => `<path d="${svgPathData(p.points)} Z" fill="none" stroke="red" stroke-width="0.25"/>`).join('');
+  const weed = job.cut?.weed;
+  const weeding = weed ? `<g fill="none" stroke="#1a73e8" stroke-width="0.25" stroke-dasharray="2 1"><path d="${svgPathData(boxCorners(weed.box))} Z"/>${weed.lines.map(line => `<path d="${svgPathData(line.points)}"/>`).join('')}</g>` : '';
   const marks = svgRegistrationMarks(job);
   const labels = job.registration.points.map(p => `<text x="${p.x}" y="${clean(height - p.y + (p.label === 'P1' || p.label === 'P3' ? 7 : -4))}" text-anchor="middle" font-size="4">${p.label}</text>`).join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${job.sheet.widthMm}mm" height="${height}mm" viewBox="0 0 ${job.sheet.widthMm} ${height}" role="img" aria-label="${escape(job.name)}"><title>${escape(job.name)}</title><rect width="100%" height="100%" fill="white" stroke="#999" stroke-width="0.3"/><g transform="translate(0 ${height}) scale(1 -1)">${cuts}${blanks}${marks}</g><g fill="#333" font-family="sans-serif">${labels}<path d="M 7 22 L 7 40 M 4 36 L 7 40 L 10 36" fill="none" stroke="#333" stroke-width="0.5"/><text x="12" y="33" font-size="4">Feed</text></g></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${job.sheet.widthMm}mm" height="${height}mm" viewBox="0 0 ${job.sheet.widthMm} ${height}" role="img" aria-label="${escape(job.name)}"><title>${escape(job.name)}</title><rect width="100%" height="100%" fill="white" stroke="#999" stroke-width="0.3"/><g transform="translate(0 ${height}) scale(1 -1)">${cuts}${weeding}${blanks}${marks}</g><g fill="#333" font-family="sans-serif">${labels}<path d="M 7 22 L 7 40 M 4 36 L 7 40 L 10 36" fill="none" stroke="#333" stroke-width="0.5"/><text x="12" y="33" font-size="4">Feed</text></g></svg>`;
 }

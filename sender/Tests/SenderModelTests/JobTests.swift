@@ -30,8 +30,10 @@ final class JobTests: XCTestCase {
         XCTAssertEqual(try decode(value).source.pageIndex, 0)
     }
     func testRejectsUnsupportedVersionAndOpenPaths() throws {
-        var value = fixture(); value["version"] = 2
+        var value = fixture(); value["version"] = 3
         XCTAssertThrowsError(try decode(value))
+        value = fixture(); value["version"] = 2
+        XCTAssertThrowsError(try decode(value), "version 2 requires cut settings")
         value = fixture(); value["paths"] = [["sourceId": "1", "closed": false, "points": [["x": 100, "y": 100], ["x": 200, "y": 100], ["x": 200, "y": 200]]]]
         XCTAssertThrowsError(try decode(value))
     }
@@ -58,5 +60,19 @@ final class JobTests: XCTestCase {
         XCTAssertEqual(bottom.y, 580, accuracy: 0.001)
         XCTAssertEqual(top.y, 20, accuracy: 0.001)
         XCTAssertEqual((bottom.x + top.x) / 2, 300, accuracy: 0.001)
+    }
+    func testDecodesVersionTwoWeedingAndRejectsItOutsideTheFrame() throws {
+        var value = fixture(); value["version"] = 2
+        value["cut"] = ["order": "nearest", "overcutMm": 0.5,
+                        "weed": ["marginMm": 3, "gutterLines": true, "box": ["left": 77, "bottom": 87, "right": 283, "top": 343],
+                                 "lines": [["points": [["x": 150, "y": 87], ["x": 150, "y": 343]]]]]]
+        let job = try decode(value)
+        XCTAssertEqual(job.cut?.order, "nearest")
+        XCTAssertEqual(job.cut?.weed?.lines.count, 1)
+        var cut = value["cut"] as! [String: Any]; var weed = cut["weed"] as! [String: Any]
+        weed["box"] = ["left": 10, "bottom": 87, "right": 283, "top": 343]; cut["weed"] = weed; value["cut"] = cut
+        XCTAssertThrowsError(try decode(value))
+        value = fixture(); value["cut"] = ["order": "source", "overcutMm": 0, "weed": NSNull()]
+        XCTAssertThrowsError(try decode(value), "version 1 must not carry cut settings")
     }
 }

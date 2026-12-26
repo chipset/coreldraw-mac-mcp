@@ -7,9 +7,9 @@ import { prepareJobFile } from './prepare.mjs';
 import { saveJob, inspectJob, planJobProgram, writeNewFile, sendJob, clearSendState } from './service.mjs';
 import { probeCutter } from './transport.mjs';
 
-const booleanFlags = new Set(['aligned', 'panel-matched', 'verify-device', 'acknowledge-uncertain']);
+const booleanFlags = new Set(['aligned', 'panel-matched', 'verify-device', 'acknowledge-uncertain', 'weed-lines']);
 const allowed = new Set(['job', 'output', 'document', 'cut-layer', 'sheet-width', 'sheet-height', 'length', 'thickness', 'gap', 'name',
-  'host', 'port', 'step', 'sha256', 'timeout', 'stall-timeout', ...booleanFlags]);
+  'host', 'port', 'step', 'sha256', 'timeout', 'stall-timeout', 'cut-order', 'overcut', 'weed-margin', ...booleanFlags]);
 const networkCommands = ['probe', 'clear-send-state', 'send'];
 
 function parse(tokens) {
@@ -37,6 +37,16 @@ function numeric(args, key, fallback) {
   return value;
 }
 
+// Only flags that were given are passed, so a plain prepare still writes a version 1 job.
+function cutOptions(args) {
+  const options = {};
+  if (args['cut-order'] !== undefined) options.cutOrder = args['cut-order'];
+  if (args.overcut !== undefined) options.overcutMm = numeric(args, 'overcut');
+  if (args['weed-margin'] !== undefined) options.weedMarginMm = numeric(args, 'weed-margin');
+  if (args['weed-lines']) options.weedLines = true;
+  return options;
+}
+
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const help = {
   utility: 'Graphtec Sender', version,
@@ -60,7 +70,7 @@ export async function runCLI(argv) {
       outputPath: required(a, 'output'), document: required(a, 'document'), cutLayer: a['cut-layer'] || 'Sticker Kiss Cut',
       sheetWidthMm: numeric(a, 'sheet-width', 457.2), sheetHeightMm: numeric(a, 'sheet-height', 609.6),
       lengthMm: numeric(a, 'length', 10), thicknessMm: numeric(a, 'thickness', 0.5), gapMm: numeric(a, 'gap', 20),
-      name: a.name || 'CorelDRAW print and cut',
+      name: a.name || 'CorelDRAW print and cut', ...cutOptions(a),
     });
   }
   if (command === 'inspect') return inspectJob(required(a, 'job'));
@@ -73,7 +83,7 @@ export async function runCLI(argv) {
       boundsMm: { x: 0, y: 0, width: 100, height: 60 },
       paths: [{ sourceId: 'demo:1', closed: true, points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 60 }, { x: 0, y: 60 }] }],
       source: { documentId: 'example:offline', pageIndex: 1 },
-    }, { name: a.name || 'Offline 100 × 60 mm pen-test preview', sheetWidthMm: 210, sheetHeightMm: 200 });
+    }, { name: a.name || 'Offline 100 × 60 mm pen-test preview', sheetWidthMm: 210, sheetHeightMm: 200, ...cutOptions(a) });
     return saveJob(required(a, 'output'), job);
   }
   if (['export-gpgl', 'export-svg', 'plan-gpgl', 'export-calibration-sheet'].includes(command)) {

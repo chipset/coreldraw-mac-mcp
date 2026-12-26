@@ -75,3 +75,16 @@ test('CLI builds a printable 10 mm calibration sheet and checks the export offli
   assert.notEqual(altered.code,0);
   assert.match(altered.value.error,/not a standard CE8000 pen calibration job/);
 });
+test('CLI demo jobs accept cut order, overcut and weeding flags',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'graphtec-cli-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'weed.graphtec.json');
+  const demo=await invoke(['demo','--output',path,'--cut-order','nearest','--overcut','0.5','--weed-margin','3','--weed-lines']);
+  assert.equal(demo.code,0,JSON.stringify(demo));
+  assert.equal(demo.value.job.version,2);
+  assert.deepEqual({order:demo.value.job.cut.order,overcutMm:demo.value.job.cut.overcutMm,margin:demo.value.job.cut.weed.marginMm},{order:'nearest',overcutMm:0.5,margin:3});
+  const plan=await invoke(['plan-gpgl','--job',path]);
+  assert.equal(plan.code,0,JSON.stringify(plan));
+  assert.equal(plan.value.weedPathCount,1);assert.equal(plan.value.cutOrder,'nearest');
+  const bad=await invoke(['demo','--output',join(dir,'bad.json'),'--weed-lines']);
+  assert.match(bad.value.error,/weed box margin/);
+});

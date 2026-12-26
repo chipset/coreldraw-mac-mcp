@@ -23,7 +23,20 @@ are not hardware-verified.** Start with a pen and scrap media before production.
    Disable fit-to-page or other scaling. Check print preview: artwork and four
    marks must appear, while cut contours must not print.
 
-The app preview shows sheet proportions, marks and cut paths, not print artwork.
+### Cutting options
+
+**Cutting options** under the sheet size (or the matching CLI flags and MCP tool fields) are stored in the job and cut by the cutter. They are not drawn on the CorelDRAW page. A job that uses any of them is saved as version 2; older version 1 jobs still open, and they produce exactly the same cutter program as before.
+
+| Option | CLI flag | Effect |
+|---|---|---|
+| Cut order | `--cut-order source\|nearest` | `nearest` starts at P1 and always moves to the closest remaining path, also picking where each path starts. `plan-gpgl` reports the pen-up travel so you can compare. |
+| Overcut | `--overcut MM` (0–2) | Cuts this far past the start of each closed path so the cut fully closes. Not applied to weed lines. |
+| Weed box | `--weed-margin MM` | Cuts a rectangle this far outside the artwork. It must stay clear of the marks: at most gap − mark length − half the mark thickness − 6 mm, which is 3.75 mm with the defaults. Use a larger `--gap` for a wider margin. |
+| Weed lines | `--weed-lines` | Also cuts straight lines through gaps of at least 1 mm that run the full width or height between designs, from weed-box edge to edge. Staggered layouts get lines only where such a gap exists. Requires a weed box. |
+
+Weeding is always cut after every design, so the sheet stays in one piece while the designs are cut.
+
+The app preview shows sheet proportions, marks and cut paths, not print artwork. Weeding appears as a dashed blue outline.
 If the new page exists but saving the job fails, the error identifies a recovered
 job under `~/Library/Application Support/Graphtec Sender/Recovered Jobs`.
 
@@ -91,6 +104,7 @@ node graphtec/cli.mjs corel-documents
 node graphtec/cli.mjs prepare-corel --document 'name:My Artwork.cdr' \
   --cut-layer 'Sticker Kiss Cut' --sheet-width 457.2 --sheet-height 609.6 \
   --length 10 --thickness 0.5 --gap 20 --output /absolute/path/job.graphtec.json
+# Optional: --cut-order nearest --overcut 0.5 --weed-margin 3 --weed-lines
 node graphtec/cli.mjs demo --output /absolute/path/offline-example.graphtec.json
 node graphtec/cli.mjs inspect --job /absolute/path/job.graphtec.json
 node graphtec/cli.mjs plan-gpgl --job /absolute/path/job.graphtec.json --step 0.025

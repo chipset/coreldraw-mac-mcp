@@ -23,6 +23,10 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
     @Published var cutLayer = "Sticker Kiss Cut"
     @Published var sheetWidth = "457.2"
     @Published var sheetHeight = "609.6"
+    @Published var cutOrder = "source"
+    @Published var overcut = ""
+    @Published var weedMargin = ""
+    @Published var weedLines = false
     @Published var host = "" { didSet { resetAcknowledgments() } }
     @Published var port = "9100" { didSet { resetAcknowledgments() } }
     @Published var step = "0.025" { didSet { resetAcknowledgments() } }
@@ -109,9 +113,21 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
         guard !document.isEmpty, let width = Double(sheetWidth), let height = Double(sheetHeight), width.isFinite, height.isFinite, width > 0, height > 0 else {
             isError = true; status = "Select a CorelDRAW document and enter positive sheet dimensions in millimeters."; return
         }
+        let overcutText = overcut.trimmingCharacters(in: .whitespaces), marginText = weedMargin.trimmingCharacters(in: .whitespaces)
+        guard overcutText.isEmpty || Double(overcutText).map({ (0...2).contains($0) }) == true,
+              marginText.isEmpty || Double(marginText).map({ $0 >= 0.5 }) == true else {
+            isError = true; status = "Overcut must be 0–2 mm and the weed margin at least 0.5 mm, or leave them empty."; return
+        }
+        guard !weedLines || !marginText.isEmpty else {
+            isError = true; status = "Weed lines need a weed box margin."; return
+        }
         guard let url = outputURL(title: "Save Prepared Cut Job", name: "cut-job.json", type: .json) else { return }
         resetAcknowledgments()
-        let args = ["prepare-corel", "--document", document, "--cut-layer", cutLayer, "--sheet-width", sheetWidth, "--sheet-height", sheetHeight, "--output", url.path]
+        var args = ["prepare-corel", "--document", document, "--cut-layer", cutLayer, "--sheet-width", sheetWidth, "--sheet-height", sheetHeight, "--output", url.path]
+        if cutOrder != "source" { args += ["--cut-order", cutOrder] }
+        if !overcutText.isEmpty { args += ["--overcut", overcutText] }
+        if !marginText.isEmpty { args += ["--weed-margin", marginText] }
+        if weedLines { args.append("--weed-lines") }
         perform("Preparing a new CorelDRAW page and registration marks…") {
             _ = try await self.call(args)
             try await self.load(url)
@@ -229,6 +245,9 @@ struct SenderView: View {
                                 Text(job.name).font(.title3.bold()).lineLimit(2)
                                 Text("\(job.sheet.widthMm, specifier: "%.1f") × \(job.sheet.heightMm, specifier: "%.1f") mm sheet · \(job.paths.count) paths · \(job.pointCount) points").font(.callout).foregroundStyle(.secondary)
                                 Text("Source document \(job.source.documentId) · page \(job.source.pageIndex)").font(.caption).foregroundStyle(.secondary)
+                                if let cut = job.cut {
+                                    Text("Cut order: \(cut.order == "nearest" ? "shortest travel" : "as in the document") · overcut \(cut.overcutMm, specifier: "%.2f") mm · \(cut.weed.map { "weed box \($0.marginMm) mm, \($0.lines.count) weed lines" } ?? "no weeding")").font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                         }
@@ -236,6 +255,7 @@ struct SenderView: View {
                         HStack(spacing: 20) {
                             Label("Cut paths", systemImage: "line.diagonal").foregroundStyle(.purple)
                             Label("Printed Type 2 marks", systemImage: "viewfinder").foregroundStyle(.primary)
+                            if job.cut?.weed != nil { Label("Weeding (cut last)", systemImage: "square.dashed").foregroundStyle(.blue) }
                         }.font(.caption)
                         Text("Nominal mark spans: feed \(job.feedSpanMm, specifier: "%.2f") mm · crossfeed \(job.crossfeedSpanMm, specifier: "%.2f") mm").font(.callout)
                         Text("P1 lower-right → P2 upper-right → P3 lower-left → P4 upper-left").font(.caption).foregroundStyle(.secondary)
@@ -275,6 +295,18 @@ struct SenderView: View {
                     TextField("Height", text: $model.sheetHeight)
                     Text("mm")
                 }.textFieldStyle(.roundedBorder)
+                DisclosureGroup("Cutting options") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("Cut order", selection: $model.cutOrder) {
+                            Text("As in the document").tag("source")
+                            Text("Shortest travel").tag("nearest")
+                        }
+                        HStack { Text("Overcut"); TextField("0", text: $model.overcut).frame(width: 60); Text("mm") }
+                        HStack { Text("Weed box margin"); TextField("none", text: $model.weedMargin).frame(width: 60); Text("mm") }
+                        Toggle("Weed lines between designs", isOn: $model.weedLines)
+                        Text("Weeding is cut after the designs. With the default marks, the weed margin can be at most 3.75 mm.").font(.caption).foregroundStyle(.secondary)
+                    }.textFieldStyle(.roundedBorder).padding(.top, 6)
+                }.font(.callout)
                 Button("Prepare New Page…", action: model.prepare).disabled(model.document.isEmpty)
                 Text("Copies artwork and cut paths to a new page. Print that page at 100% (actual size). Never scale to fit.").font(.caption).foregroundStyle(.secondary)
             }.padding(5)
@@ -329,6 +361,15 @@ struct JobPreview: View {
                 for (i, point) in cut.points.enumerated() { if i == 0 { path.move(to: position(point.x, point.y)) } else { path.addLine(to: position(point.x, point.y)) } }
                 path.closeSubpath()
                 context.stroke(path, with: .color(index % 2 == 0 ? .purple : .red), lineWidth: 1.2)
+            }
+            if let weed = job.cut?.weed {
+                var path = Path()
+                path.addRect(CGRect(origin: position(weed.box.left, weed.box.top), size: CGSize(width: (weed.box.right - weed.box.left) * transform.scale, height: (weed.box.top - weed.box.bottom) * transform.scale)))
+                for line in weed.lines where line.points.count == 2 {
+                    path.move(to: position(line.points[0].x, line.points[0].y))
+                    path.addLine(to: position(line.points[1].x, line.points[1].y))
+                }
+                context.stroke(path, with: .color(.blue), style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
             }
             for mark in job.registration.points {
                 let right = mark.label == "P1" || mark.label == "P2"
