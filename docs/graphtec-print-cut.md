@@ -63,6 +63,23 @@ completed cutting. There is no automatic discovery, sending or retry. Automatic
 optical ARMS scanning is not implemented. The panel's **TEST ARMS SENSOR** is a
 diagnostic that cuts a cross; this workflow does not invoke it.
 
+## Check a job before connecting
+
+Open a job and choose **GP-GL and Print Files → Check GP-GL Offline**. The check
+encodes the exact movement program for the selected panel step without connecting to
+a cutter. The CLI result includes the quantized feed and crossfeed bounds in
+millimeters from P1, maximum absolute rounding on either axis, byte count and
+SHA-256 of the program. A program whose path collapses at the selected step
+fails this check.
+
+For a physical pen test, choose **Examples → 10 mm Pen Calibration…**, then
+**GP-GL and Print Files → Export Calibration Reference Sheet…**. Print the
+reference SVG on US Letter at actual size and measure the gray square. It should
+measure 10 mm along each side. Load the printed sheet with a pen installed and
+complete the manual four-point alignment before a separately confirmed send.
+Check the traced square along both axes and check that the asymmetric triangle
+lands on its reference. Repeat alignment if the marks or plot disagree.
+
 ## CLI
 
 Run from the repository root with Node 22+. Output files must use new absolute
@@ -76,17 +93,24 @@ node graphtec/cli.mjs prepare-corel --document 'name:My Artwork.cdr' \
   --length 10 --thickness 0.5 --gap 20 --output /absolute/path/job.graphtec.json
 node graphtec/cli.mjs demo --output /absolute/path/offline-example.graphtec.json
 node graphtec/cli.mjs inspect --job /absolute/path/job.graphtec.json
+node graphtec/cli.mjs plan-gpgl --job /absolute/path/job.graphtec.json --step 0.025
 node graphtec/cli.mjs export-gpgl --job /absolute/path/job.graphtec.json \
   --step 0.025 --output /absolute/path/job.gpgl
+node graphtec/cli.mjs calibration --output /absolute/path/pen.graphtec.json
+node graphtec/cli.mjs export-calibration-sheet --job /absolute/path/pen.graphtec.json \
+  --output /absolute/path/pen-reference.svg
 node graphtec/cli.mjs probe --host CUTTER_ADDRESS --port 9100 --timeout 5000
 node graphtec/cli.mjs send --job /absolute/path/job.graphtec.json \
   --host CUTTER_ADDRESS --port 9100 --step 0.025 \
   --sha256 INSPECTED_SHA256 --aligned --panel-matched --verify-device
 ```
 
-`demo` is an offline 100 × 60 mm rectangle preview, not the 10 mm calibration.
-`inspect` validates the job and returns the SHA256 and nominal mark distances.
-Reinspect after any job change; all three send flags are required operator checks.
+`demo` creates the offline 100 × 60 mm preview. `calibration` creates the 10 mm
+registered pen job. It accepts `--sheet-width` and `--sheet-height` in millimeters.
+For example, use 210 and 297 for A4. `inspect` returns the job SHA-256 and nominal
+mark distances. The `programSha256` reported by `plan-gpgl` matches
+`export-gpgl` and `send` at the same panel step. Inspect again after any job
+change. All three send flags remain required operator checks.
 
 ## Interrupted-send recovery
 
@@ -123,11 +147,10 @@ preparation and app interaction require an unlocked desktop and appropriate Mac
 permissions. The commands above are validation instructions, not a claim that
 every check or live interaction has passed in this environment.
 
-For first physical validation, use a pen: (1) plot a **10 mm square** and measure
-both axes to verify step size, scale and orientation; (2) print a small registered
-sheet at actual size, perform manual four-point alignment, and plot an overlay;
-(3) measure alignment throughout the frame before trying a blade. No physical
-cutter test is claimed by this guide.
+Use the 10 mm pen calibration before the first production job. Then check
+alignment throughout the frame of the actual print before trying a blade.
+Offline tests verify the calibration sheet geometry, the encoded movement and
+the exported program digest. Physical cutter behavior still requires a test.
 
 ## Protocol evidence and limits
 

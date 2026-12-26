@@ -16,8 +16,11 @@ export const inspectionTools = [
   tool('inspect_curve', 'Read native nodes and subpath closure for one curve StaticID on the active page, including nested groups. Positions use document units. Unsupported collections fail clearly; unsupported scalar measurements are null with incomplete=true. Node offset defaults to 0, limit to 100, subpath bound to 100. Node and subpath arrays share a 128 KiB UTF-8 JSON budget.', {
     id, offset: integer(0, 1000000), limit: integer(1, 1000), maxSubpaths: integer(1, 500)
   }, ['id']),
-  tool('production_preflight', 'Read-only active-page/group checks for requested object dimensions (document units), open curve subpaths, and bitmap DPI estimates from pixel size/axis bounds. Bitmap DPI remains unknown because transform integrity cannot be proven. Optional ids restrict roots. Reports pass/fail/unknown; incomplete or unavailable checks never pass. Defaults: tolerance 0.01, minDpi 300, maxShapes 1000, limit 100, maxSubpaths 1000. Fonts, duplicate geometry, PowerClip contents and other pages are not checked. Detail reports share a 128 KiB UTF-8 JSON budget; summary checks continue after detail truncation.', {
+  tool('production_preflight', 'Read-only production checks for object dimensions, open curve subpaths and bitmap DPI. Select pages or allPages for multi-page inspection. Opt in to PowerClip contents, current font availability and exact duplicate line/Bezier subpaths. Unknown native evidence never passes. Bitmap axis bounds alone are only estimates. Explicit ids restrict active-page roots. Detail reports share a 128 KiB UTF-8 budget.', {
     ids: { type: 'array', items: id, minItems: 1, maxItems: 1000, uniqueItems: true },
+    pages: { type: 'array', items: integer(1, 1000000), minItems: 1, maxItems: 100, uniqueItems: true },
+    allPages: { type: 'boolean' }, maxPages: integer(1, 100),
+    includePowerClips: { type: 'boolean' }, checkFonts: { type: 'boolean' }, checkDuplicateGeometry: { type: 'boolean' },
     expectedWidth: positive, expectedHeight: positive, tolerance: { type: 'number', minimum: 0, maximum: 1000000 },
     minDpi: { type: 'number', exclusiveMinimum: 0, maximum: 100000 }, ...limits, maxSubpaths: integer(1, 1000)
   })
@@ -57,7 +60,7 @@ function metadata(s,parentId){
 }
 var scanned=0,incomplete=false,truncated=false,reasons=[],seen={};
 function mark(reason){incomplete=true;if(reasons.indexOf(reason)<0&&reasons.length<20)reasons.push(reason);}
-function walk(shapes,parentId,depth,visit){
+function walk(shapes,parentId,depth,visit,clipContext){
   var n=count(shapes);if(n===null){mark('Native shape collection unavailable');return true;}
   if(depth>30&&n){mark('Group depth exceeds 30');truncated=true;return true;}
   for(var i=1;i<=n;i++){
@@ -68,8 +71,16 @@ function walk(shapes,parentId,depth,visit){
     if(sid===null||sid<=0||Math.floor(sid)!==sid)mark('StaticID unavailable');
     else{if(seen[sid]){mark('Repeated StaticID; group traversal incomplete');continue;}seen[sid]=true;}
     if(type===null)mark('Native shape type unavailable');
-    if(visit(s,parentId)===false)return false;
-    if(args.recursive!==false&&type===7){if(!walk(read(s,'Shapes'),sid,depth+1,visit))return false;}
+    if(visit(s,parentId,clipContext)===false)return false;
+    if(args.recursive!==false&&type===7){if(!walk(read(s,'Shapes'),sid,depth+1,visit,clipContext))return false;}
+    if(args.includePowerClips){
+      var clip;
+      try{clip=s.PowerClip;}catch(e){clip=undefined;}
+      // SDK23 may throw for a non-container too. Without readback, the
+      // requested expanded scope cannot be proven complete.
+      if(clip===undefined)mark('Native PowerClip property unavailable');
+      else if(clip){if(!walk(read(clip,'Shapes'),sid,depth+1,visit,(clipContext||'')+'/'+sid))return false;}
+    }
   }
   return true;
 }
@@ -118,17 +129,139 @@ function check(status,reason,extra){var result={status:status,reason:reason};if(
 function na(reason){return check('pass',reason,{applicable:false});}
 var unit=read(doc,'Unit'),mmPerUnit=finite(unit)?{1:25.4,3:1,4:10,14:25.4/72}[unit]:null;
 var tolerance=args.tolerance===undefined?0.01:args.tolerance,minDpi=args.minDpi===undefined?300:args.minDpi,pathLimit=args.maxSubpaths===undefined?1000:args.maxSubpaths,geometryBudget=10000;
-var reports=[],reportBudgetExhausted=false,limit=args.limit===undefined?100:args.limit,total=0,keys=['dimensions','openCurves','bitmapDpi'],summary={},counts={pass:0,fail:0,unknown:0};
+var reports=[],details=[],limit=args.limit===undefined?100:args.limit,total=0,keys=['dimensions','openCurves','bitmapDpi'],summary={},counts={pass:0,fail:0,unknown:0};
+if(args.checkFonts)keys.push('fonts');
+if(args.checkDuplicateGeometry)keys.push('duplicateGeometry');
 for(var k=0;k<keys.length;k++)summary[keys[k]]=check('pass','Checked scanned scope',{pass:0,fail:0,unknown:0,applicable:false});
-function inspect(s,parentId){
+function record(key,entry){
+  var aggregate=summary[key];counts[entry.status]++;aggregate[entry.status]++;
+  if(entry.applicable!==false)aggregate.applicable=true;
+  if(entry.status==='fail')aggregate.status='fail';else if(entry.status==='unknown'&&aggregate.status!=='fail')aggregate.status='unknown';
+}
+function nodeXY(node){
+  var x=number(read(node,'PositionX')),y=number(read(node,'PositionY'));
+  return x===null||y===null?null:[x,y];
+}
+function bitmapQuad(bitmap,width,height,left,bottom){
+  var paths=read(read(bitmap,'BoundingBoxPath'),'SubPaths'),p=item(paths,1),nodes=read(p,'Nodes'),segments=read(p,'Segments');
+  if(count(paths)!==1||read(p,'Closed')!==true||count(nodes)!==4||count(segments)!==4)return null;
+  var corners=[];
+  for(var i=1;i<=4;i++){
+    var pt=nodeXY(item(nodes,i));if(!pt||read(item(segments,i),'Type')!==0)return null;corners.push(pt);
+  }
+  var origin=corners[0],u=[corners[1][0]-origin[0],corners[1][1]-origin[1]],v=[corners[3][0]-origin[0],corners[3][1]-origin[1]];
+  var epsilon=Math.max(0.000001,Math.max(width,height)*0.000001);
+  if(Math.abs(origin[0]+u[0]+v[0]-corners[2][0])>epsilon||Math.abs(origin[1]+u[1]+v[1]-corners[2][1])>epsilon)return null;
+  var xs=corners.map(function(p){return p[0];}),ys=corners.map(function(p){return p[1];});
+  var minX=Math.min.apply(null,xs),minY=Math.min.apply(null,ys);
+  if(Math.abs(minX-left)>epsilon||Math.abs(minY-bottom)>epsilon||Math.abs(Math.max.apply(null,xs)-minX-width)>epsilon||Math.abs(Math.max.apply(null,ys)-minY-height)>epsilon)return null;
+  var lengths=Math.sqrt(u[0]*u[0]+u[1]*u[1])*Math.sqrt(v[0]*v[0]+v[1]*v[1]);
+  var area=Math.abs(u[0]*v[1]-u[1]*v[0]);
+  return finite(lengths)&&finite(area)&&area>lengths*0.00000001?[u,v]:null;
+}
+function minimumDpi(quad,pixelsU,pixelsV){
+  // Largest singular value of the in-per-pixel transform gives the worst
+  // directional sampling, even with shear. Node starting order is unspecified.
+  var u=quad[0],v=quad[1],a=u[0]/pixelsU,b=u[1]/pixelsU,c=v[0]/pixelsV,d=v[1]/pixelsV;
+  var uu=a*a+b*b,vv=c*c+d*d,dot=a*c+b*d;
+  var scale=Math.sqrt((uu+vv+Math.sqrt((uu-vv)*(uu-vv)+4*dot*dot))/2);
+  return scale>0&&finite(scale)?25.4/(mmPerUnit*scale):null;
+}
+function bitmapCheck(s,m,parentId){
+  var bitmap=read(s,'Bitmap'),px=number(read(bitmap,'SizeWidth')),py=number(read(bitmap,'SizeHeight')),angle=number(read(s,'RotationAngle')),w=m.width,h=m.height;
+  if(!mmPerUnit||w===null||h===null||w<=0||h<=0||px===null||py===null||px<=0||py<=0)return check('unknown','Positive pixel/drawn dimensions and supported physical units required');
+  var quad=parentId===null&&!args.ids&&m.x!==null&&m.y!==null?bitmapQuad(bitmap,w,h,m.x,m.y):null;
+  if(quad){
+    var a=minimumDpi(quad,px,py),b=minimumDpi(quad,py,px);
+    if(finite(a)&&finite(b)){
+      var lower=Math.min(a,b),upper=Math.max(a,b);
+      // CorelDRAW can round page coordinates before reporting them. Allow a
+      // small comparison band for a definitive failure, never for a pass.
+      var dpiRoundingTolerance=Math.min(0.001,minDpi*0.00001);
+      var shortfall=minDpi-upper;
+      var status=lower>=minDpi?'pass':shortfall>dpiRoundingTolerance?'fail':'unknown';
+      var reason='Directional DPI bounds from the native page-positioned bitmap quadrilateral. Pixel axes cannot be assumed from node ordering.';
+      if(status==='unknown'&&shortfall>0)reason+=' The upper bound is within the DPI cutoff rounding tolerance.';
+      return check(status,reason,
+        {minimumDpiLowerBound:lower,minimumDpiUpperBound:upper,minDpi:minDpi,dpiRoundingTolerance:dpiRoundingTolerance,pixelWidth:px,pixelHeight:py});
+    }
+  }
+  if(angle===null||Math.abs(angle%180)>0.000001)return check('unknown','Native transformed bitmap quadrilateral unavailable');
+  var dx=px/(w*mmPerUnit/25.4),dy=py/(h*mmPerUnit/25.4);
+  return !finite(dx)||!finite(dy)?check('unknown','Axis-bound DPI estimate is not finite'):check('unknown','Axis bounds do not prove absence of shear or ancestor transforms',{estimatedDpiX:dx,estimatedDpiY:dy,minDpi:minDpi,pixelWidth:px,pixelHeight:py});
+}
+var fontNames;
+function fontCheck(shape){
+  if(fontNames===undefined){
+    fontNames=null;
+    var fonts=read(host,'FontList'),n=count(fonts);
+    if(n!==null&&n>0&&n<=20000){
+      var available=Object.create(null);
+      for(var i=1;i<=n;i++){var f=item(fonts,i);if(typeof f!=='string'||!f)break;available[f.toLowerCase()]=true;}
+      if(i>n)fontNames=available;
+    }
+  }
+  var font=read(read(read(shape,'Text'),'Story'),'Font');
+  var present=typeof font==='string'&&font&&fontNames!==null?!!fontNames[font.toLowerCase()]:null;
+  return check(present===false?'fail':'unknown',present===false?'Current story font is absent from the installed font inventory':'Original substitution and mixed-font provenance are unavailable',
+    {font:typeof font==='string'&&font?font.slice(0,500):null,currentFontInstalled:present,substitutions:'unknown'});
+}
+var signatureBudget=10000,curveRecords=[],signatureCounts=Object.create(null),coverage=Object.create(null),pageNumber=null;
+function minRotation(tokens){
+  var n=tokens.length,i=0,j=1,k=0;
+  while(i<n&&j<n&&k<n){
+    var a=tokens[(i+k)%n],b=tokens[(j+k)%n];
+    if(a===b){k++;continue;}
+    if(a>b){i+=k+1;if(i===j)i++;}else{j+=k+1;if(i===j)j++;}k=0;
+  }
+  var start=Math.min(i,j);return tokens.slice(start).concat(tokens.slice(0,start)).join(';');
+}
+function signature(subpath){
+  var segments=read(subpath,'Segments'),n=count(segments),closed=read(subpath,'Closed');
+  if(n===null||n<1||n>signatureBudget||typeof closed!=='boolean')return null;
+  signatureBudget-=n;
+  var forward=[],reverse=[],prior=null,first=null;
+  for(var i=1;i<=n;i++){
+    var segment=item(segments,i),kind=read(segment,'Type'),start=nodeXY(read(segment,'StartNode')),end=nodeXY(read(segment,'EndNode'));
+    if(!start||!end||kind!==0&&kind!==1)return null;
+    if(prior&&(prior[0]!==start[0]||prior[1]!==start[1]))return null;
+    if(!first)first=start;
+    prior=end;
+    var controls=[];
+    if(kind===1){
+      controls=['StartingControlPointX','StartingControlPointY','EndingControlPointX','EndingControlPointY'].map(function(key){return number(read(segment,key));});
+      if(controls.indexOf(null)!==-1)return null;
+    }
+    forward.push(JSON.stringify(start.concat(controls,end)));
+    reverse.push(JSON.stringify(end.concat(controls.slice(2),controls.slice(0,2),start)));
+  }
+  if(closed&&(first[0]!==prior[0]||first[1]!==prior[1]))return null;
+  reverse.reverse();
+  var a=closed?minRotation(forward):forward.join(';'),b=closed?minRotation(reverse):reverse.join(';');
+  return (closed?'closed:':'open:')+(a<b?a:b);
+}
+function rememberCurve(paths,checks,clipContext){
+  var n=count(paths),keys=[],complete=n!==null&&n>0&&n<=pathLimit,context=String(pageNumber)+(clipContext||'');
+  if(n!==null)for(var i=1;i<=Math.min(n,pathLimit);i++){
+    var geometry=signature(item(paths,i));
+    if(geometry===null){complete=false;continue;}
+    var key=context+':'+geometry;keys.push(key);signatureCounts[key]=(signatureCounts[key]||0)+1;
+  }
+  if(!complete)coverage[context]=false;
+  curveRecords.push({checks:checks,keys:keys,context:context,complete:complete});
+}
+function inspect(s,parentId,clipContext){
   var m=metadata(s,parentId),type=m.type,w=m.width,h=m.height,checks={};
+  if(pageNumber!==null)m.pageIndex=pageNumber;
+  if(clipContext)m.powerClipContent=true;
   // Only these primitive/group enums are supported by this bounded preflight.
   var supportedType=type===1||type===2||type===3||type===4||type===5||type===6||type===7;
   if(args.expectedWidth===undefined&&args.expectedHeight===undefined)checks.dimensions=na('No object dimension target requested');
   else if(args.expectedWidth!==undefined&&(w===null||w<0)||args.expectedHeight!==undefined&&(h===null||h<0))checks.dimensions=check('unknown','Requested object dimension unavailable');
   else checks.dimensions=check((args.expectedWidth===undefined||Math.abs(w-args.expectedWidth)<=tolerance)&&(args.expectedHeight===undefined||Math.abs(h-args.expectedHeight)<=tolerance)?'pass':'fail','Compared object dimensions in document units',{width:w,height:h,tolerance:tolerance});
+  var paths=type===3?read(read(s,'Curve'),'SubPaths'):null;
   if(type===3){
-    var paths=read(read(s,'Curve'),'SubPaths'),n=count(paths),open=0,unknown=false;
+    var n=count(paths),open=0,unknown=false;
     if(n===null||n<1)checks.openCurves=check('unknown','Native curve subpaths unavailable');
     else{
       var bound=Math.min(n,pathLimit,geometryBudget);if(bound<n)unknown=true;geometryBudget-=bound;
@@ -136,28 +269,61 @@ function inspect(s,parentId){
       checks.openCurves=check(open?'fail':unknown?'unknown':'pass',unknown?'Closure metadata unavailable or geometry bound reached':'Checked native subpath closure',{openSubpaths:open,subpathsChecked:bound,subpathTotal:n});
     }
   }else checks.openCurves=!supportedType?check('unknown','Native shape type unavailable or unsupported'):na('Shape is not a native curve');
-  if(type===5){
-    var bitmap=read(s,'Bitmap'),px=number(read(bitmap,'SizeWidth')),py=number(read(bitmap,'SizeHeight')),angle=number(read(s,'RotationAngle'));
-    if(angle===null||Math.abs(angle%180)>0.000001)checks.bitmapDpi=check('unknown','Finite unrotated bounds required for effective DPI');
-    else if(!mmPerUnit||w===null||h===null||w<=0||h<=0||px===null||py===null||px<=0||py<=0)checks.bitmapDpi=check('unknown','Positive pixel/drawn dimensions and supported physical units required');
-    else{
-      var dx=px/(w*mmPerUnit/25.4),dy=py/(h*mmPerUnit/25.4);
-      checks.bitmapDpi=!finite(dx)||!finite(dy)?check('unknown','Axis-bound DPI estimate is not finite'):check('unknown','Axis bounds do not prove absence of shear or ancestor transforms',{estimatedDpiX:dx,estimatedDpiY:dy,minDpi:minDpi,pixelWidth:px,pixelHeight:py});
-    }
-  }else checks.bitmapDpi=!supportedType?check('unknown','Native shape type unavailable or unsupported'):na('Shape is not a bitmap');
-  for(var k=0;k<keys.length;k++){
-    var key=keys[k],entry=checks[key],aggregate=summary[key];counts[entry.status]++;aggregate[entry.status]++;
-    if(entry.applicable!==false)aggregate.applicable=true;
-    if(entry.status==='fail')aggregate.status='fail';else if(entry.status==='unknown'&&aggregate.status!=='fail')aggregate.status='unknown';
+  checks.bitmapDpi=type===5?bitmapCheck(s,m,parentId):!supportedType?check('unknown','Native shape type unavailable or unsupported'):na('Shape is not a bitmap');
+  if(args.checkFonts)checks.fonts=type===6?fontCheck(s):!supportedType?check('unknown','Native shape type unavailable or unsupported'):na('Shape is not editable text');
+  if(args.checkDuplicateGeometry){
+    if(type===3)rememberCurve(paths,checks,clipContext);
+    else checks.duplicateGeometry=!supportedType?check('unknown','Native shape type unavailable or unsupported'):na('Shape is not a native curve');
   }
-  total++;if(reports.length<limit&&!reportBudgetExhausted){m.checks=checks;if(!appendReport(reports,m))reportBudgetExhausted=true;}
+  for(var k=0;k<keys.length;k++){
+    var key=keys[k];if(checks[key])record(key,checks[key]);
+  }
+  total++;if(details.length<limit){m.checks=checks;details.push(m);}
 }
-if(args.ids){var roots=[];for(var i=0;i<args.ids.length;i++)roots.push(getShape(args.ids[i]));walk({Count:roots.length,Item:function(i){return roots[i-1];}},null,0,inspect);}
-else walk(page.Shapes,null,0,inspect);
+var pageMode=args.allPages===true||args.pages!==undefined,scannedPages=[];
+if(args.allPages===true&&args.pages!==undefined||pageMode&&args.ids)throw new Error('Choose allPages, explicit pages, or active-page shape IDs');
+if(pageMode){
+  var pages=read(doc,'Pages'),pageCount=count(pages),maxPages=args.maxPages===undefined?100:args.maxPages;
+  if(pageCount===null||pageCount<1)throw new Error('Document pages unavailable');
+  var targets=args.pages||[];
+  if(!targets.length){
+    for(var i=1;i<=Math.min(pageCount,maxPages);i++)targets.push(i);
+    if(targets.length<pageCount){mark('Page traversal bound reached');truncated=true;}
+  }else{
+    for(var i=0;i<targets.length;i++)if(targets[i]>pageCount)throw new Error('Page index not found: '+targets[i]);
+    if(targets.length>maxPages)throw new Error('Requested pages exceed maxPages');
+  }
+  for(var i=0;i<targets.length;i++){
+    pageNumber=targets[i];
+    var selectedPage=item(pages,pageNumber);
+    if(!selectedPage){mark('Native page unavailable');continue;}
+    seen={};scannedPages.push(pageNumber);
+    if(!walk(read(selectedPage,'Shapes'),null,0,inspect))break;
+  }
+}else if(args.ids){
+  var roots=[];for(var i=0;i<args.ids.length;i++)roots.push(getShape(args.ids[i]));
+  walk({Count:roots.length,Item:function(i){return roots[i-1];}},null,0,inspect);
+}else walk(read(page,'Shapes'),null,0,inspect);
+for(var i=0;i<curveRecords.length;i++){
+  var curveRecord=curveRecords[i],matches=0;
+  for(var j=0;j<curveRecord.keys.length;j++)matches+=signatureCounts[curveRecord.keys[j]]-1;
+  var uncertain=incomplete||!curveRecord.complete||coverage[curveRecord.context]===false;
+  var duplicate=check(matches?'fail':uncertain?'unknown':'pass',matches?'Exact native subpath geometry is duplicated':uncertain?'Native curve geometry or comparison scope is incomplete':'Compared exact line and Bezier segments within the same page and clip context',
+    {duplicateMatchCount:matches,subpathsCompared:curveRecord.keys.length,complete:!uncertain});
+  curveRecord.checks.duplicateGeometry=duplicate;
+  record('duplicateGeometry',duplicate);
+}
+for(var i=0;i<details.length;i++)if(!appendReport(reports,details[i]))break;
 if(total===0&&(args.expectedWidth!==undefined||args.expectedHeight!==undefined)){summary.dimensions.status='unknown';summary.dimensions.reason='No objects were available for requested dimensions';}
 if(incomplete)for(var k=0;k<keys.length;k++){var aggregate=summary[keys[k]];if(aggregate.status!=='fail')aggregate.status='unknown';aggregate.reason='Object traversal incomplete';}
 var passed=!incomplete;for(var k=0;k<keys.length;k++)if(summary[keys[k]].status!=='pass')passed=false;
-return {scope:'active-page objects and nested groups',restrictedToIds:args.ids||null,unit:scalar(unit),total:total,scanned:scanned,items:reports,checks:summary,counts:counts,passed:passed,incomplete:incomplete,truncated:truncated,reportsTruncated:reports.length<total,reasons:reasons,notChecked:['fonts','duplicateGeometry','PowerClipContents','otherPages']};`
+var notChecked=[];
+if(!args.checkFonts)notChecked.push('fonts');
+if(!args.checkDuplicateGeometry)notChecked.push('duplicateGeometry');
+if(!args.includePowerClips)notChecked.push('PowerClipContents');
+if(args.allPages!==true)notChecked.push('otherPages');
+var scope=(pageMode?'selected document pages':'active-page objects')+' and nested groups'+(args.includePowerClips?' and PowerClip contents':'');
+return {scope:scope,scannedPages:scannedPages,restrictedToIds:args.ids||null,unit:scalar(unit),total:total,scanned:scanned,items:reports,checks:summary,counts:counts,passed:passed,incomplete:incomplete,truncated:truncated,reportsTruncated:reports.length<total,reasons:reasons,notChecked:notChecked};`
 };
 
 export function buildInspectionOperation(name, args = {}) {

@@ -27,26 +27,41 @@ async function matchesDocument(document, selector) {
   return await samePath(document.fullFileName, path);
 }
 
-async function verifySave(path, result, expectedDocument) {
+async function verifySave(path, result, expectedDocument, previousFile) {
   if (expectedDocument !== undefined) {
     if (!await matchesDocument(result?.sourceDocument, expectedDocument)) throw new Error('Save not verified: source document does not match the requested document selector');
     if (!Number.isInteger(result?.shapeCountBefore) || result.shapeCountBefore < 0 || result.shapeCountBefore !== result.shapeCountAfter) throw new Error('Save not verified: source document shape count changed or is missing');
     if (!await samePath(result?.document?.fullFileName, path)) throw new Error('Save not verified: returned document identity does not match the target');
   }
+  const previouslyAssociated = await samePath(result?.previousFullFileName, path);
   // Mac SaveAs can silently refuse an existing target. A valid header alone
   // cannot distinguish that refusal from a racing writer's Corel document.
-  if (await samePath(result?.previousFullFileName, path)) {
+  if (!previousFile && previouslyAssociated) {
     throw new Error('Save not verified: document was already associated with the target before SaveAs');
   }
   if (!await samePath(result?.fullFileName, path)) {
     throw new Error('Save not verified: the active CorelDRAW document is not associated with the requested target');
   }
+  if (previousFile && (!previouslyAssociated || typeof result.dirtyBefore !== 'boolean'
+    || result.dirtyAfter !== false || result.saved !== result.dirtyBefore || result.alreadySaved !== !result.dirtyBefore)) {
+    throw new Error('Save not verified: in-place association or modified-state report is inconsistent');
+  }
+  const { info, ...file } = await readCdrFile(path, 'Save not verified', !!previousFile);
+  if (previousFile) {
+    const changed = ['dev', 'ino', 'size', 'mtimeNs'].some(key => info[key] !== previousFile[key]);
+    if (changed !== result.saved) throw new Error('Save not verified: disk change does not match the in-place save result');
+  }
+  return { ...result, ...file };
+}
+
+async function readCdrFile(path, message, requireSingleLink = false) {
   let file;
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const info = await file.stat();
-    if (!info.isFile() || info.size < 12) throw new Error('target is missing, empty, or not a regular Corel document');
-    const header = Buffer.alloc(Math.min(info.size, 4096));
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat({ bigint: true });
+    if (!info.isFile() || info.size < 12n) throw new Error('target is missing, empty, or not a regular Corel document');
+    if (requireSingleLink && info.nlink !== 1n) throw new Error('in-place save requires a CDR with a single filesystem link');
+    const header = Buffer.alloc(info.size > 4096n ? 4096 : Number(info.size));
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const bytes = header.subarray(0, bytesRead);
     let fileFormat;
@@ -61,9 +76,9 @@ async function verifySave(path, result, expectedDocument) {
         && bytes.subarray(content, content + mime.length).toString('ascii') === mime) fileFormat = 'corel-zip';
     }
     if (!fileFormat) throw new Error('target does not have a recognized CorelDRAW document header');
-    return { ...result, savedBytes: info.size, fileFormat };
+    return { info, savedBytes: Number(info.size), fileFormat };
   } catch (error) {
-    throw new Error(`Save not verified: ${error.message}`);
+    throw new Error(`${message}: ${error.message}`);
   } finally {
     await file?.close();
   }
@@ -140,7 +155,9 @@ export class CorelBridge {
         if (error?.killed || error?.name === 'AbortError') {
           reject(new Error(execution
             ? 'CorelDRAW request timed out or was cancelled; the script may have already executed. Inspect the document before retrying.'
-            : 'CorelDRAW status request timed out or was cancelled.'));
+            : args[0] === 'recover'
+              ? 'Bridge recovery timed out. Check CorelDRAW status to see whether the recovery record was cleared.'
+              : 'CorelDRAW status request timed out or was cancelled.'));
           return;
         }
         if (error?.code === 'ENOENT') { reject(new Error('Native helper is missing. Run ./scripts/build-native.sh before starting the MCP server.')); return; }
@@ -163,13 +180,28 @@ export class CorelBridge {
     });
   }
 
-  run(code, { signal, savePath, expectedDocument, exportPath, format, preview = false } = {}) {
+  recover(signal) {
+    return this.serial(async () => {
+      if (signal?.aborted) throw new Error('Request cancelled before execution');
+      const response = await this.invoke(['recover', this.bundleId]);
+      if (response.recoveryRequired !== false) throw new Error('Bridge recovery status could not be verified');
+      return { recoveryRequired: false };
+    });
+  }
+
+  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, preview = false } = {}) {
     return this.serial(async () => {
       if (signal?.aborted) throw new Error('Request cancelled before execution');
       // Recheck at dispatch because another request may have saved this path while queued.
       if (savePath && exportPath) throw new Error('A request cannot save and export simultaneously');
       if (exportPath && (!isAbsolute(exportPath) || !['png', 'pdf', 'svg'].includes(format))) throw new Error('Export requires an absolute path and supported format');
-      if (savePath || exportPath) {
+      let previousFile;
+      if (saveInPlace) {
+        if (typeof savePath !== 'string' || !isAbsolute(savePath) || !/\.cdr$/i.test(savePath) || expectedDocument !== 'path:' + savePath) {
+          throw new Error('Save in place requires the exact existing CDR document ID');
+        }
+        previousFile = (await readCdrFile(savePath, 'Save in place refused', true)).info;
+      } else if (savePath || exportPath) {
         try { await lstat(savePath || exportPath); throw new Error('Save/export target already exists; overwriting is disabled'); }
         catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
@@ -183,7 +215,7 @@ export class CorelBridge {
         const script = stagedPath ? `var __corelOutputPath = ${JSON.stringify(stagedPath)};\n${code}` : code;
         await writeFile(path, wrapScript(script, prefix), { mode: 0o600 });
         const response = await this.invoke(['run', this.bundleId, path, prefix, String(this.timeoutSeconds)], signal, true);
-        if (savePath) return await verifySave(savePath, response.result, expectedDocument);
+        if (savePath) return await verifySave(savePath, response.result, expectedDocument, previousFile);
         if (exportPath) {
           const verified = await verifyExport(stagedPath, response.result, format);
           // link is an atomic no-clobber publication on the same filesystem.

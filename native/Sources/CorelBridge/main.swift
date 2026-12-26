@@ -77,6 +77,9 @@ func acquireLock() {
 if args[1] == "recover" {
     acquireLock()
     do {
+        if recovery.required && (installedURL == nil || session[kCGSessionLoginDoneKey as String] as? Bool != true) {
+            throw BridgeError("Run recovery from a logged-in macOS desktop session that can see the CorelDRAW installation.")
+        }
         try recovery.recover(bundleID: bundleID, applicationIsRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty })
         output(["ok": true, "recoveryRequired": false])
     }
@@ -97,6 +100,9 @@ guard path.hasPrefix("/"), URL(fileURLWithPath: path).pathExtension.lowercased()
 }
 acquireLock()
 // Closing the descriptor on process exit releases the cross-process lock.
+guard !recovery.required else {
+    output(["ok": false, "error": "A previous script has an indeterminate outcome. Inspect your document, quit CorelDRAW, then run coreldraw-bridge recover BUNDLE_ID. No new script was run."], code: 1)
+}
 process.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
 let scriptDir = ProcessInfo.processInfo.environment["CORELDRAW_SCRIPT_DIR"] ??
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Corel/CorelDRAW Graphics Suite 2021/Draw/Scripts").path
@@ -110,10 +116,6 @@ do {
         guard try String(contentsOf: managedURL, encoding: .utf8).hasPrefix(managedHeader) else {
             throw BridgeError("CodexMCP.js exists and is not managed by this server; refusing to overwrite it")
         }
-    }
-    if recovery.required {
-        try idleScript.write(to: managedURL, atomically: true, encoding: .utf8)
-        throw BridgeError("A previous script has an indeterminate outcome. Inspect your document, quit CorelDRAW, then run coreldraw-bridge recover BUNDLE_ID. No new script was run.")
     }
     let source = try String(contentsOfFile: path, encoding: .utf8)
     try (managedHeader + source).write(to: managedURL, atomically: true, encoding: .utf8)

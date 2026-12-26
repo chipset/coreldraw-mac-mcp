@@ -15,12 +15,17 @@ available; it is not a headless rendering service.
 | Component | Responsibility |
 | --- | --- |
 | `src/server.mjs` | JSON-RPC, MCP initialization, tool/resource discovery, cancellation and image responses |
-| `src/tools.mjs` | The 48-tool catalog, bounded input validation and operation dispatch |
+| `src/tools.mjs` | Tool catalog, bounded input validation and operation dispatch |
 | `src/document.mjs` | Document selectors, scalar snapshots, group traversal and named Undo groups |
+| `src/document-lifecycle.mjs` | Exact open, activation, clean close, in-place save and history calls |
 | `src/editor.mjs` | Vector creation, styling, layout, selection and native effects |
+| `src/advanced-artwork.mjs` | Bitmap trace, curve node editing and exterior cut paths |
+| `src/advanced-style.mjs` | Multistop gradients, drop shadows and PowerClip operations |
 | `src/object-operations.mjs` | Duplication, deletion, curve conversion and text read/write |
+| `src/object-labels.mjs` | CDR-bound label manifests and StaticID resolution after reopen |
 | `src/pages.mjs` | Paginated pages, page changes, layer activation and verified layer flags |
 | `src/inspection.mjs` | Bounded search, curve metadata and pass/fail/unknown checks |
+| `src/print-production.mjs` | Named spot palette, fill and outline inspection and styling |
 | `src/files.mjs` | Import/export/save builders and destination preflight |
 | `src/workflows.mjs` | Editable scenes, personalization, dimensions and cut-line styling |
 | `src/bridge.mjs` | Serialized execution, private request files and output verification/publication |
@@ -49,19 +54,22 @@ response envelopes are limited to 256 KiB of UTF-8 JSON.
 
 Save As refuses existing destinations, supplies native no-overwrite options and
 verifies source identity, object counts, resulting path and CDR container bytes.
+Save in place uses the exact existing CDR and verifies native dirty-state and
+filesystem evidence. It cannot detect every edit by an external writer while
+CorelDRAW controls the actual save.
 Exports use private staging paths, verify format signatures and publish through an
 atomic no-clobber link. These checks do not establish visual fidelity.
 
 Some Corel proxies report callable methods as `typeof === 'undefined'`. Support is
 determined by actual calls and postflight results. Shape-name writes can be ignored
-on this Mac, so scenes return JSON label/ID manifests instead of promising persistent
-CDR names. IDs must be refreshed after reopening.
+on this Mac. Scene manifests retain logical labels. The object-label tools can
+resolve the labels to fresh StaticIDs after reopening the same unchanged CDR.
 
-Inspection is bounded by item count, depth and serialized size. Unavailable
-measurements produce unknown results. Bitmap DPI estimates cannot prove the absence
-of shear or ancestor transforms and remain unknown for production checks. Fonts,
-duplicate geometry, PowerClip contents, other pages and physical output are outside
-the current preflight scope.
+Inspection is bounded by item count, depth and serialized size. Preflight can
+inspect selected pages, PowerClips, available fonts and exact supported duplicate
+geometry. Unavailable measurements produce unknown results. Axis-aligned bitmap
+bounds alone cannot establish effective DPI, and font availability cannot establish
+substitution history. Physical output requires separate validation.
 
 Trusted `run_javascript` code has the full powers of Corel scripts and can bypass
 structured document targeting, Undo and destination checks.

@@ -125,9 +125,12 @@ test('closes each path once and quantizes fractional coordinates to panel resolu
   const job = make();
   job.paths[0].points[1] = { x: 149.987, y: 50.013 };
   job.paths[0].points.push(clone(job.paths[0].points[0]));
-  const output = api.encodeGPGL(job, { stepMm: 0.025 }).data.toString('ascii');
+  const encoded = api.encodeGPGL(job, { stepMm: 0.025 });
+  const output = encoded.data.toString('ascii');
   assert.match(output, /D801,801\x03/);
   assert.equal(output.match(/D800,4800\x03/g).length, 1);
+  assert.deepEqual(encoded.plottedBoundsMm, { feedMin: 20, feedMax: 100, crossfeedMin: 20, crossfeedMax: 120 });
+  assert.equal(encoded.maxAxisRoundingMm, 0.012);
 });
 
 test('refuses geometry that collapses at the selected panel step', () => {

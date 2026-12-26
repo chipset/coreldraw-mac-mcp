@@ -29,6 +29,7 @@ if [ -z "$task_node" ] || [ ! -x "$task_node" ]; then
     exit 1
 fi
 "$task_node" --input-type=module -e 'if (Number(process.versions.node.split(".")[0]) < 22) { console.error("Node 22 or newer is required."); process.exit(1); }'
+task_version=$("$task_node" -p 'require(process.argv[1]).version' "$task_root/package.json")
 for task_required in graphtec/cli.mjs graphtec/job.mjs graphtec/corel.mjs graphtec/transport.mjs; do
     if [ ! -f "$task_root/$task_required" ]; then
         printf 'Missing runtime file: %s\n' "$task_required" >&2
@@ -54,6 +55,7 @@ cp "$task_bin/GraphtecSender" "$task_bundle/Contents/MacOS/GraphtecSender"
 # cached jobs, build products, user data, credentials or a Node binary.
 for task_module in "$task_root/graphtec/"*.mjs; do cp "$task_module" "$task_bundle/Contents/Resources/runtime/graphtec/"; done
 for task_module in "$task_root/src/"*.mjs; do cp "$task_module" "$task_bundle/Contents/Resources/runtime/src/"; done
+cp "$task_root/package.json" "$task_bundle/Contents/Resources/runtime/package.json"
 cp "$task_root/native/coreldraw-bridge" "$task_bundle/Contents/Resources/runtime/native/coreldraw-bridge"
 chmod 755 "$task_bundle/Contents/MacOS/GraphtecSender" "$task_bundle/Contents/Resources/runtime/native/coreldraw-bridge"
 
@@ -64,8 +66,8 @@ task_plist="$task_bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string Graphtec Sender' "$task_plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string GraphtecSender' "$task_plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundlePackageType string APPL' "$task_plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.4.0' "$task_plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 4' "$task_plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $task_version" "$task_plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 5' "$task_plist"
 /usr/libexec/PlistBuddy -c 'Add :LSMinimumSystemVersion string 13.0' "$task_plist"
 /usr/libexec/PlistBuddy -c 'Add :LSApplicationCategoryType string public.app-category.graphics-design' "$task_plist"
 /usr/libexec/PlistBuddy -c 'Add :NSHighResolutionCapable bool true' "$task_plist"

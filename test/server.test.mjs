@@ -5,6 +5,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createCalibrationJob } from '../graphtec/job.mjs';
 
 async function client(t, helperBody = 'console.log(JSON.stringify({ok:true,running:true,accessibilityTrusted:false}));') {
   const dir = await mkdtemp(join(tmpdir(), 'corel-mcp-test-'));
@@ -70,6 +71,45 @@ test('MCP serves migration reference and the actual tool schemas without native 
   const listed=await c.send('tools/list');
   assert.deepEqual(JSON.parse(catalog.result.contents[0].text),listed.result.tools);
   assert.equal((await c.send('resources/read',{uri:'coreldraw://missing'})).error.code,-32602);
+});
+
+test('MCP bridge recovery delegates to the helper without dispatching a CorelDRAW script', async t => {
+  const c = await client(t, `
+    if (process.argv[2] !== 'recover') throw new Error('Unexpected native command');
+    console.log(JSON.stringify({ok:true,recoveryRequired:false}));`);
+  await c.send('initialize');
+  const response = await c.send('tools/call', { name: 'coreldraw_recover_bridge' });
+  assert.equal(response.result.isError, false);
+  assert.deepEqual(JSON.parse(response.result.content[0].text), { recoveryRequired: false });
+});
+
+test('MCP bridge recovery preserves the native refusal while CorelDRAW is running', async t => {
+  const c = await client(t, `
+    if (process.argv[2] !== 'recover') throw new Error('Unexpected native command');
+    console.log(JSON.stringify({ok:false,error:'Quit CorelDRAW before recovery.'}));
+    process.exitCode = 1;`);
+  await c.send('initialize');
+  const response = await c.send('tools/call', { name: 'coreldraw_recover_bridge' });
+  assert.equal(response.result.isError, true);
+  assert.match(response.result.content[0].text, /Quit CorelDRAW/);
+});
+
+test('MCP Graphtec preflight returns bounded plot evidence without dispatching a native helper', async t => {
+  const c = await client(t, 'throw new Error("Graphtec preflight must not dispatch a native helper");');
+  await c.send('initialize');
+  const path = join(c.dir, 'calibration.graphtec.json');
+  await writeFile(path, JSON.stringify(createCalibrationJob()));
+  const response = await c.send('tools/call', {
+    name: 'coreldraw_preflight_graphtec_job', arguments: { path, stepMm: 0.025 },
+  });
+  assert.equal(response.result.isError, false);
+  const report = JSON.parse(response.result.content[0].text);
+  assert.equal(report.pathCount, 2);
+  assert.equal(report.hardwareVerified, false);
+  assert.equal(report.completionVerified, false);
+  assert.equal(Object.hasOwn(report, 'data'), false);
+  assert.match(report.programSha256, /^[a-f0-9]{64}$/);
+  assert.equal(report.plottedBoundsMm.feedMax - report.plottedBoundsMm.feedMin, 10);
 });
 
 test('MCP rejects pre-initialization calls and invalid tools without losing session', async t => {

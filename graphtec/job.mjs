@@ -221,9 +221,20 @@ export function encodeGPGL(job, { stepMm = 0.025 } = {}) {
   const origin = job.registration.points[0];
   const commands = [];
   let pointCount = 0;
+  let feedMin = Infinity, feedMax = -Infinity, crossfeedMin = Infinity, crossfeedMax = -Infinity;
+  let maxAxisRoundingMm = 0;
   for (const path of job.paths) {
     pointCount += path.points.length;
-    const vertices = path.points.map(p => ({ x: Math.round((p.y - origin.y) / stepMm), y: Math.round((origin.x - p.x) / stepMm) }));
+    const vertices = path.points.map(p => {
+      const feed = p.y - origin.y, crossfeed = origin.x - p.x;
+      const x = Math.round(feed / stepMm), y = Math.round(crossfeed / stepMm);
+      feedMin = Math.min(feedMin, x);
+      feedMax = Math.max(feedMax, x);
+      crossfeedMin = Math.min(crossfeedMin, y);
+      crossfeedMax = Math.max(crossfeedMax, y);
+      maxAxisRoundingMm = Math.max(maxAxisRoundingMm, Math.abs(x * stepMm - feed), Math.abs(y * stepMm - crossfeed));
+      return { x, y };
+    });
     while (vertices.length > 1 && vertices.at(-1).x === vertices[0].x && vertices.at(-1).y === vertices[0].y) vertices.pop();
     if (!nondegenerate(vertices)) fail('cut path becomes degenerate at the selected panel step');
     const pair = p => `${p.x},${p.y}\x03`;
@@ -232,17 +243,66 @@ export function encodeGPGL(job, { stepMm = 0.025 } = {}) {
     commands.push(`D${pair(vertices[0])}`, `M${pair(vertices[0])}`);
   }
   const data = Buffer.from(commands.join(''), 'ascii');
-  return { data, bytes: data.length, pointCount, pathCount: job.paths.length, stepMm, nominalFeedMm: clean(job.registration.frame.top - job.registration.frame.bottom), nominalCrossfeedMm: clean(job.registration.frame.right - job.registration.frame.left) };
+  return {
+    data, bytes: data.length, pointCount, pathCount: job.paths.length, stepMm,
+    nominalFeedMm: clean(job.registration.frame.top - job.registration.frame.bottom),
+    nominalCrossfeedMm: clean(job.registration.frame.right - job.registration.frame.left),
+    plottedBoundsMm: {
+      feedMin: clean(feedMin * stepMm), feedMax: clean(feedMax * stepMm),
+      crossfeedMin: clean(crossfeedMin * stepMm), crossfeedMax: clean(crossfeedMax * stepMm),
+    },
+    maxAxisRoundingMm: clean(maxAxisRoundingMm),
+  };
+}
+
+const calibrationSource = 'example:ce8000-pen-calibration';
+const calibrationPaths = [
+  { sourceId: 'calibration:square', closed: true, points: [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }] },
+  { sourceId: 'calibration:orientation', closed: true, points: [{ x: 2, y: 2 }, { x: 5, y: 2 }, { x: 2, y: 4 }] },
+];
+
+export function createCalibrationJob({ sheetWidthMm = 215.9, sheetHeightMm = 279.4 } = {}) {
+  return createJob({
+    boundsMm: { x: 0, y: 0, width: 10, height: 10 },
+    paths: calibrationPaths,
+    source: { documentId: calibrationSource, pageIndex: 1 },
+  }, { sheetWidthMm, sheetHeightMm, name: 'CE8000 10 mm pen calibration' });
+}
+
+const svgPathData = vertices => vertices.map((p, i) => `${i ? 'L' : 'M'} ${p.x} ${p.y}`).join(' ');
+
+function svgRegistrationMarks(job) {
+  const thickness = job.registration.thicknessMm;
+  return job.registration.points.map(point => {
+    const geometry = svgPathData(markVertices(point, job.registration.lengthMm));
+    return `<path d="${geometry}" fill="none" stroke="black" stroke-width="${thickness}" stroke-linecap="butt" stroke-linejoin="miter"/>`;
+  }).join('');
+}
+
+export function renderCalibrationSheetSVG(job) {
+  validateJob(job);
+  const { widthMm: width, heightMm: height } = job.sheet;
+  const expected = createCalibrationJob({ sheetWidthMm: width, sheetHeightMm: height });
+  if (job.source.documentId !== calibrationSource || job.paths.length !== expected.paths.length ||
+      job.registration.lengthMm !== expected.registration.lengthMm ||
+      job.registration.thicknessMm !== expected.registration.thicknessMm ||
+      !job.registration.points.every((point, index) => same(point.x, expected.registration.points[index].x) && same(point.y, expected.registration.points[index].y)) ||
+      !job.paths.every((path, index) => {
+        const wanted = expected.paths[index];
+        return path.sourceId === wanted.sourceId && path.points.length === wanted.points.length &&
+          path.points.every((point, pointIndex) => same(point.x, wanted.points[pointIndex].x) && same(point.y, wanted.points[pointIndex].y));
+      })) fail('the job is not a standard CE8000 pen calibration job');
+  const references = job.paths.map(path => `<path d="${svgPathData(path.points)} Z"/>`).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}mm" height="${height}mm" viewBox="0 0 ${width} ${height}"><title>CE8000 10 mm pen calibration reference</title><g transform="translate(0 ${height}) scale(1 -1)">${svgRegistrationMarks(job)}<g fill="none" stroke="#777" stroke-width="0.25">${references}</g></g></svg>`;
 }
 
 export function renderJobSVG(job) {
   validateJob(job);
   const escape = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
   const height = job.sheet.heightMm;
-  const pathData = vertices => vertices.map((p, i) => `${i ? 'L' : 'M'} ${p.x} ${p.y}`).join(' ');
   const blanks = job.registration.blankingRects.map(r => `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" fill="white"/>`).join('');
-  const cuts = job.paths.map(p => `<path d="${pathData(p.points)} Z" fill="none" stroke="red" stroke-width="0.25"/>`).join('');
-  const marks = job.registration.points.map(p => `<path d="${pathData(markVertices(p, job.registration.lengthMm))}" fill="none" stroke="black" stroke-width="${job.registration.thicknessMm}" stroke-linecap="butt" stroke-linejoin="miter"/>`).join('');
+  const cuts = job.paths.map(p => `<path d="${svgPathData(p.points)} Z" fill="none" stroke="red" stroke-width="0.25"/>`).join('');
+  const marks = svgRegistrationMarks(job);
   const labels = job.registration.points.map(p => `<text x="${p.x}" y="${clean(height - p.y + (p.label === 'P1' || p.label === 'P3' ? 7 : -4))}" text-anchor="middle" font-size="4">${p.label}</text>`).join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${job.sheet.widthMm}mm" height="${height}mm" viewBox="0 0 ${job.sheet.widthMm} ${height}" role="img" aria-label="${escape(job.name)}"><title>${escape(job.name)}</title><rect width="100%" height="100%" fill="white" stroke="#999" stroke-width="0.3"/><g transform="translate(0 ${height}) scale(1 -1)">${cuts}${blanks}${marks}</g><g fill="#333" font-family="sans-serif">${labels}<path d="M 7 22 L 7 40 M 4 36 L 7 40 L 10 36" fill="none" stroke="#333" stroke-width="0.5"/><text x="12" y="33" font-size="4">Feed</text></g></svg>`;
 }

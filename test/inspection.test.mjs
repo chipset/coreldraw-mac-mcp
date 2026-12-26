@@ -261,3 +261,117 @@ test('preflight cannot pass a zero-rotation sheared bitmap from axis bounds alon
   assert.equal(check.dpiX, undefined);
   assert.equal(check.dpiY, undefined);
 });
+
+test('preflight walks explicit pages and PowerClip children without changing the active page', () => {
+  const state = fixture([shape(1, { PowerClip: null })]);
+  const clipped = curve(4, false);
+  clipped.PowerClip = null;
+  state.doc.Pages = collection([state.doc.ActivePage, { Shapes: collection([shape(2, { PowerClip: { Shapes: collection([clipped]) } })]) }]);
+  const result = run('production_preflight', { pages: [2], includePowerClips: true }, state);
+  assert.deepEqual(result.scannedPages, [2]);
+  assert.equal(result.items[1].pageIndex, 2);
+  assert.equal(result.items[1].powerClipContent, true);
+  assert.equal(result.items[1].parentId, 2);
+  assert.equal(result.checks.openCurves.status, 'fail');
+  assert.equal(result.incomplete, false);
+  assert.equal(state.doc.ActivePage.Name, 'Page');
+  assert.throws(() => run('production_preflight', { pages: [3] }, state), /Page index not found/);
+  assert.throws(() => run('production_preflight', { pages: [1], ids: [1] }, state), /Choose allPages/);
+  const incomplete = run('production_preflight', { allPages: true, maxPages: 1 }, state);
+  assert.equal(incomplete.truncated, true);
+  assert.equal(incomplete.passed, false);
+  assert.deepEqual(incomplete.scannedPages, [1]);
+  const unknownClip = Object.defineProperty(shape(1), 'PowerClip', { get() { throw new Error('Unavailable'); } });
+  const unreadable = fixture([unknownClip]);
+  assert.equal(run('production_preflight', { includePowerClips: true }, unreadable).incomplete, true);
+});
+
+function lineSegment(start, end, controls) {
+  return {
+    Type: controls ? 1 : 0,
+    StartNode: { PositionX: start[0], PositionY: start[1] }, EndNode: { PositionX: end[0], PositionY: end[1] },
+    ...(controls ? { StartingControlPointX: controls[0], StartingControlPointY: controls[1], EndingControlPointX: controls[2], EndingControlPointY: controls[3] } : {}),
+  };
+}
+const segmentCurve = (id, segments, closed = true) => shape(id, { Type: 3, Curve: { SubPaths: collection([{ Closed: closed, Segments: collection(segments) }]) } });
+
+test('preflight detects exact closed Bézier duplicates despite reversed direction and start node', () => {
+  const a = [0, 0], b = [20, 0], c = [10, 10];
+  const first = segmentCurve(1, [lineSegment(a, b, [6, -3, 14, -3]), lineSegment(b, c), lineSegment(c, a)]);
+  const reversed = segmentCurve(2, [lineSegment(c, b), lineSegment(b, a, [14, -3, 6, -3]), lineSegment(a, c)]);
+  const distinct = segmentCurve(3, [lineSegment(a, b, [6, -2, 14, -2]), lineSegment(b, c), lineSegment(c, a)]);
+  const result = run('production_preflight', { checkDuplicateGeometry: true, limit: 1 }, fixture([distinct, first, reversed]));
+  assert.equal(result.items[0].checks.duplicateGeometry.status, 'pass');
+  assert.equal(result.checks.duplicateGeometry.fail, 2);
+  assert.equal(result.checks.duplicateGeometry.status, 'fail');
+  const state = fixture([first]);
+  state.doc.Pages = collection([state.doc.ActivePage, { Shapes: collection([reversed]) }]);
+  assert.equal(run('production_preflight', { allPages: true, checkDuplicateGeometry: true }, state).passed, true);
+  reversed.Curve.SubPaths.Item(1).Segments.Item(2).StartingControlPointX = undefined;
+  assert.equal(run('production_preflight', { checkDuplicateGeometry: true }, fixture([first, reversed])).checks.duplicateGeometry.status, 'unknown');
+});
+
+test('preflight separates installed current fonts from unverified substitution history', () => {
+  const textShape = (id, font) => shape(id, { Type: 6, Text: { Story: { Font: font } } });
+  const state = fixture([textShape(1, 'Known Sans'), textShape(2, 'Missing Sans')]);
+  state.host.FontList = collection(['Known Sans', 'Other']);
+  const result = run('production_preflight', { checkFonts: true }, state);
+  assert.equal(result.items[0].checks.fonts.currentFontInstalled, true);
+  assert.equal(result.items[0].checks.fonts.status, 'unknown');
+  assert.equal(result.items[0].checks.fonts.substitutions, 'unknown');
+  assert.equal(result.items[1].checks.fonts.status, 'fail');
+  assert.equal(result.passed, false);
+});
+
+function transformedBitmap(corners, widthPixels, heightPixels) {
+  const xs = corners.map(([x]) => x), ys = corners.map(([, y]) => y);
+  const path = {
+    Closed: true,
+    Nodes: collection(corners.map(([PositionX, PositionY]) => ({ PositionX, PositionY }))),
+    Segments: collection(corners.map(() => ({ Type: 0 }))),
+  };
+  return shape(1, {
+    Type: 5, RotationAngle: 12, LeftX: Math.min(...xs), BottomY: Math.min(...ys),
+    SizeWidth: Math.max(...xs) - Math.min(...xs), SizeHeight: Math.max(...ys) - Math.min(...ys),
+    Bitmap: { SizeWidth: widthPixels, SizeHeight: heightPixels, BoundingBoxPath: { SubPaths: collection([path]) } },
+  });
+}
+
+test('verified top-level bitmap quadrilateral handles rotation, shear and unknown pixel-axis pairing', () => {
+  const rotated = transformedBitmap([[2, 5], [2.6, 5.8], [1.8, 6.4], [1.2, 5.6]], 600, 600);
+  const independent = run('production_preflight', {}, fixture([rotated], 1)).items[0].checks.bitmapDpi;
+  assert.equal(independent.status, 'pass');
+  assert.ok(Math.abs(independent.minimumDpiLowerBound - 600) < 1e-6);
+  const sheared = transformedBitmap([[0, 0], [1, 0], [1 + Math.sqrt(3), 1], [Math.sqrt(3), 1]], 500, 500);
+  const low = run('production_preflight', {}, fixture([sheared], 1)).items[0].checks.bitmapDpi;
+  assert.equal(low.status, 'fail');
+  assert.ok(low.minimumDpiUpperBound < 250);
+  const asymmetric = transformedBitmap([[0, 0], [1, 0], [1, 2], [0, 2]], 1000, 400);
+  const ambiguous = run('production_preflight', {}, fixture([asymmetric], 1)).items[0].checks.bitmapDpi;
+  assert.equal(ambiguous.status, 'unknown');
+  assert.ok(ambiguous.minimumDpiLowerBound < 300 && ambiguous.minimumDpiUpperBound >= 300);
+  const group = shape(2, { Type: 7, Shapes: collection([rotated]) });
+  assert.equal(run('production_preflight', {}, fixture([group], 1)).checks.bitmapDpi.status, 'unknown');
+});
+
+test('bitmap preflight treats near-cutoff coordinate rounding as inconclusive', () => {
+  const rectangle = (width, height, px, py) => transformedBitmap(
+    [[0, 0], [width, 0], [width, height], [0, height]], px, py,
+  );
+  const nominal = run('production_preflight', {}, fixture([rectangle(2, 2, 600, 600)], 1));
+  assert.equal(nominal.items[0].checks.bitmapDpi.status, 'pass');
+
+  // Dimensions reported by CorelDRAW for the 620 × 400 nominal 300 DPI fixture.
+  const rounded = run('production_preflight', {}, fixture([rectangle(52.4934, 33.8666, 620, 400)], 3));
+  const actual = rounded.items[0].checks.bitmapDpi;
+  assert.ok(Math.abs(actual.minimumDpiUpperBound - 299.999618999722) < 1e-8);
+  assert.ok(actual.minimumDpiLowerBound < 194);
+  assert.equal(actual.dpiRoundingTolerance, 0.001);
+  assert.match(actual.reason, /rounding tolerance/);
+  assert.equal(actual.status, 'unknown');
+  assert.equal(rounded.passed, false);
+
+  const belowCutoff = 600 / 299.998;
+  const low = run('production_preflight', {}, fixture([rectangle(belowCutoff, belowCutoff, 600, 600)], 1));
+  assert.equal(low.items[0].checks.bitmapDpi.status, 'fail');
+});

@@ -6,6 +6,11 @@ import { fileTools, buildFileOperation } from './files.mjs';
 import { objectOperationTools, buildObjectOperation } from './object-operations.mjs';
 import { pageTools, buildPageOperation } from './pages.mjs';
 import { inspectionTools, buildInspectionOperation } from './inspection.mjs';
+import { documentLifecycleTools, buildDocumentLifecycleOperation } from './document-lifecycle.mjs';
+import { advancedArtworkTools, buildAdvancedArtworkOperation } from './advanced-artwork.mjs';
+import { advancedStyleTools, buildAdvancedStyleOperation } from './advanced-style.mjs';
+import { printProductionTools, buildPrintProductionOperation } from './print-production.mjs';
+import { objectLabelTools, buildObjectLabelOperation } from './object-labels.mjs';
 
 const coordinate = { type: 'number', minimum: -1000000, maximum: 1000000 };
 const dimension = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
@@ -19,11 +24,18 @@ const makeTool = (name, description, properties = {}, required = [], readOnly = 
 
 export const tools = [
   makeTool('coreldraw_status', 'Inspect installed/running CorelDRAW, Accessibility permission, and desktop session readiness. Does not launch CorelDRAW or change its UI.', {}, [], true),
+  makeTool('coreldraw_recover_bridge', 'Clear a pending script recovery record after inspecting any affected drawing and quitting CorelDRAW. The native helper refuses while CorelDRAW is running. This does not replay the previous script or start CorelDRAW.'),
   makeTool('coreldraw_prepare_graphtec_job', 'Copy the source page printable artwork and a named closed-curve cut layer to a NEW page with printable Graphtec Type 2 marks and nonprinting cut paths; write a new JSON job for Graphtec Sender. Does not contact or move the cutter. Manual four-point panel alignment and matching GP-GL settings are required before sending.', {
     document:documentProperty,outputPath:{type:'string',minLength:1,maxLength:4096},cutLayer:{type:'string',minLength:1,maxLength:255},
     sheetWidthMm:dimension,sheetHeightMm:dimension,lengthMm:{type:'number',minimum:5,maximum:20},thicknessMm:{type:'number',minimum:.3,maximum:1},gapMm:{type:'number',minimum:0,maximum:1000},name:{type:'string',minLength:1,maxLength:200},
   },['document','outputPath']),
+  makeTool('coreldraw_preflight_graphtec_job', 'Validate a saved Graphtec job and its quantized GP-GL plot bounds at the selected panel step. Reads only the local job file. Reports geometry and rounding evidence, without contacting the cutter.', {
+    path: { type: 'string', minLength: 1, maxLength: 4096, pattern: '^/' },
+    stepMm: { type: 'number', enum: [0.1, 0.05, 0.025, 0.01] },
+  }, ['path'], true),
   ...documentTools,
+  ...documentLifecycleTools,
+  ...objectLabelTools,
   makeTool('coreldraw_inspect_document', 'Read bounded document metadata, page size, units and object counts. An omitted selector reads the active document.', { document: documentProperty }, [], true),
   makeTool('coreldraw_create_document', 'Create a new named CorelDRAW document with a single page measured in millimeters (Corel unit enum 3). Returns its selector.', {
     name: { type: 'string', minLength: 1, maxLength: 200 }, width: dimension, height: dimension,
@@ -36,7 +48,9 @@ export const tools = [
   makeTool('coreldraw_run_javascript', 'Run trusted local JavaScript inside CorelDRAW with host. code is a function body returning JSON. Full native escape hatch: can modify any document or save paths; structured tool target/undo restrictions do not apply. No automatic retries after timeout.', {
     code: { type: 'string', minLength: 1, maxLength: 100000 },
   }, ['code']),
-  ...[...editorTools, ...fileTools, ...workflowTools, ...objectOperationTools, ...pageTools, ...inspectionTools].map(tool => ({...tool,inputSchema:{...tool.inputSchema,properties:{document:documentProperty,...tool.inputSchema.properties}}})),
+  ...[...editorTools, ...fileTools, ...workflowTools, ...objectOperationTools, ...pageTools, ...inspectionTools,
+    ...advancedArtworkTools, ...advancedStyleTools, ...printProductionTools]
+    .map(tool => ({...tool,inputSchema:{...tool.inputSchema,properties:{document:documentProperty,...tool.inputSchema.properties}}})),
 ];
 
 export function validateSchema(rule, value, key = 'arguments') {
@@ -77,7 +91,9 @@ export async function buildOperation(name, args = {}) {
   validateSchema(tool.inputSchema, args);
   switch (name) {
     case 'coreldraw_prepare_graphtec_job': return {graphtec:args};
+    case 'coreldraw_preflight_graphtec_job': return {graphtecPreflight:args};
     case 'coreldraw_status': return { status: true };
+    case 'coreldraw_recover_bridge': return { recovery: true };
     case 'coreldraw_list_documents': return {code: documentRuntime + `var out=[];if(host.Documents.Count>100)throw new Error('Document count exceeds 100');for(var i=1;i<=host.Documents.Count;i++)out.push(describeDocument(host.Documents.Item(i)));return {documentCount:host.Documents.Count,documents:out};`};
     case 'coreldraw_inspect_document': return { code: !args.document ? documentRuntime + `if(host.Documents.Count<1)return {documentCount:0,activeDocument:null};return {documentCount:host.Documents.Count,activeDocument:describeDocument(host.ActiveDocument)};` : documentScript(args, 'return {documentCount:host.Documents.Count,document:describeDocument(doc)};') };
     case 'coreldraw_create_document': return { code: documentRuntime + `
@@ -93,7 +109,13 @@ export async function buildOperation(name, args = {}) {
       return { code: args.code };
     }
   }
-  let operation = buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args) || buildPageOperation(name,args) || buildInspectionOperation(name,args);
+  const lifecycleOperation = await buildDocumentLifecycleOperation(name, args);
+  if (lifecycleOperation) return lifecycleOperation;
+  const labelOperation = buildObjectLabelOperation(name, args);
+  if (labelOperation) return labelOperation;
+  let operation = buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args)
+    || buildPageOperation(name,args) || buildInspectionOperation(name,args) || buildAdvancedArtworkOperation(name,args)
+    || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args);
   if (!operation) operation = await buildFileOperation(name,args);
   if (!operation) throw new Error(`Tool is not implemented: ${name}`);
   return {...operation,code:documentScript(args,operation.body,{mutates:operation.mutates,label:operation.label})};

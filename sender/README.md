@@ -40,6 +40,12 @@ swift test --package-path sender --scratch-path /tmp/graphtec-sender-tests
    These confirmations reset when a job, address, port or step changes and after
    each send attempt. A send is bound to the SHA256 returned by job inspection.
 
+**GP-GL and Print Files → Check GP-GL Offline** encodes the selected job at the
+chosen panel step and checks quantization without a device connection.
+**Examples → 10 mm Pen Calibration** creates a registered pen-test job.
+**Export Calibration Reference Sheet** becomes available for that job and creates
+an actual-size US Letter SVG with the matching registration marks and targets.
+
 TCP delivery is experimental on CE8000 pending physical validation. A successful
 send reports bytes delivered to the socket; it cannot confirm cutting completion.
 Use a pen-only calibration before production. There is no automatic sending,
@@ -60,8 +66,9 @@ entrypoint with `GRAPHTEC_CLI_PATH` or the `GraphtecCLIPath` property-list key;
 
 All commands must write one JSON object to stdout. A nonzero exit is an error;
 `{error,message}` is displayed without interpreting shell text. The app uses
-`corel-documents`, `prepare-corel`, `inspect`, `demo`, `export-gpgl`, `probe`, and
-`send` with the flags documented in [the workflow guide](../docs/graphtec-print-cut.md). `inspect` must
+`corel-documents`, `prepare-corel`, `inspect`, `demo`, `plan-gpgl`,
+`export-gpgl`, `calibration`, `export-calibration-sheet`, `probe`, and `send`
+with the flags documented in [the workflow guide](../docs/graphtec-print-cut.md). `inspect` must
 return `{job,sha256}`; `corel-documents` returns `{documents:[{id,name,...}]}`;
 successful `send` returns `status: "delivered-to-socket"`.
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import {CorelBridge} from '../src/bridge.mjs';
 import {buildOperation} from '../src/tools.mjs';
-import {createJob,encodeGPGL,renderJobSVG} from './job.mjs';
+import {createJob,createCalibrationJob,renderCalibrationSheetSVG,renderJobSVG} from './job.mjs';
 import {prepareJobFile} from './prepare.mjs';
-import {saveJob,inspectJob,writeNewFile,sendJob,clearSendState} from './service.mjs';
+import {saveJob,inspectJob,planJobProgram,writeNewFile,sendJob,clearSendState} from './service.mjs';
 import {probeCutter} from './transport.mjs';
 
 const booleanFlags=new Set(['aligned','panel-matched','verify-device','acknowledge-uncertain']);
@@ -17,7 +18,8 @@ function parse(tokens){const args={};for(let i=0;i<tokens.length;i++){
 }return args;}
 function required(args,key){if(typeof args[key]!=='string'||!args[key])throw new Error('Missing required --'+key);return args[key];}
 function numeric(args,key,fallback){if(args[key]===undefined)return fallback;const n=Number(args[key]);if(!Number.isFinite(n))throw new Error('--'+key+' must be finite');return n;}
-const help={utility:'Graphtec Sender',version:'0.4.0',commands:['corel-documents','prepare-corel','inspect','export-gpgl','export-svg','probe','send','clear-send-state','demo'],note:'Manual four-point panel alignment required. TCP delivery is not cutting completion. No automatic optical ARMS scanning.'};
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const help={utility:'Graphtec Sender',version,commands:['corel-documents','prepare-corel','inspect','plan-gpgl','export-gpgl','export-svg','calibration','export-calibration-sheet','probe','send','clear-send-state','demo'],note:'Manual four-point panel alignment required. TCP delivery is not cutting completion. No automatic optical ARMS scanning.'};
 
 export async function runCLI(argv){
   const command=argv[0]||'help',a=parse(argv.slice(1));
@@ -34,17 +36,24 @@ export async function runCLI(argv){
       name:a.name||'CorelDRAW print and cut'});
   }
   if(command==='inspect')return inspectJob(required(a,'job'));
+  if(command==='calibration'){
+    const job=createCalibrationJob({sheetWidthMm:numeric(a,'sheet-width',undefined),sheetHeightMm:numeric(a,'sheet-height',undefined)});
+    return saveJob(required(a,'output'),job);
+  }
   if(command==='demo'){
     const job=createJob({boundsMm:{x:0,y:0,width:100,height:60},paths:[{sourceId:'demo:1',closed:true,
       points:[{x:0,y:0},{x:100,y:0},{x:100,y:60},{x:0,y:60}]}],source:{documentId:'example:offline',pageIndex:1}},
       {name:a.name||'Offline 100 × 60 mm pen-test preview',sheetWidthMm:210,sheetHeightMm:200});
     return saveJob(required(a,'output'),job);
   }
-  if(command==='export-gpgl'||command==='export-svg'){
-    const {job,sha256}=await inspectJob(required(a,'job'));
+  if(command==='export-gpgl'||command==='export-svg'||command==='plan-gpgl'||command==='export-calibration-sheet'){
+    const inspected=await inspectJob(required(a,'job'));
+    const {job,sha256}=inspected;
     if(command==='export-svg')return {...await writeNewFile(required(a,'output'),renderJobSVG(job)),sha256};
-    const {data,...metadata}=encodeGPGL(job,{stepMm:numeric(a,'step',.025)});
-    return {...await writeNewFile(required(a,'output'),data),...metadata,sha256,hardwareVerified:false};
+    if(command==='export-calibration-sheet')return {...await writeNewFile(required(a,'output'),renderCalibrationSheetSVG(job)),sha256};
+    const {data,...metadata}=planJobProgram(inspected,numeric(a,'step',.025));
+    if(command==='plan-gpgl')return {status:'offline-plan',path:inspected.path,...metadata};
+    return {...await writeNewFile(required(a,'output'),data),...metadata};
   }
   const target={host:required(a,'host'),port:numeric(a,'port',9100),timeoutMs:numeric(a,'timeout',5000)};
   if(command==='probe')return probeCutter(target);

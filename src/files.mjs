@@ -6,6 +6,18 @@ const filePath = { type: 'string', minLength: 1, maxLength: 4096 };
 const dpi = { type: 'integer', minimum: 36, maximum: 1200 };
 const pixels = { type: 'integer', minimum: 1, maximum: 16384 };
 const raster = { dpi, width: pixels, height: pixels, transparent: { type: 'boolean' } };
+const enumeration = (...values) => ({ type: 'string', enum: values });
+const flag = { type: 'boolean' };
+const pdf = { type: 'object', additionalProperties: false, properties: {
+  preset: enumeration('screen', 'pdfx-1a', 'pdfx-4'),
+  scope: enumeration('document', 'page', 'selection', 'range'),
+  pageRange: { type: 'string', minLength: 1, maxLength: 500, pattern: '^[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*$' },
+  colorMode: enumeration('rgb', 'cmyk', 'grayscale', 'native'),
+  spotColors: enumeration('preserve', 'rgb', 'cmyk', 'grayscale'),
+  textAsCurves: flag, embedFonts: flag, cropMarks: flag, registrationMarks: flag, preserveOverprints: flag,
+  bleedMm: { type: 'number', minimum: 0, maximum: 100, multipleOf: 0.01 },
+  colorDpi: dpi,
+} };
 const tool = (name, description, properties, required, readOnly = false) => ({ name, description,
   inputSchema: { type: 'object', properties, required, additionalProperties: false },
   annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: false, openWorldHint: false },
@@ -16,11 +28,102 @@ export const fileTools = [
     document: { type: 'string', minLength: 1, maxLength: 4096 }, path: filePath,
   }, ['document', 'path']),
   tool('coreldraw_import_file', 'Import a local CDR, PDF, SVG, PNG or JPEG onto the selected document active layer. Requires newly created selected shape IDs; silent native import failures return an error.', { path: filePath }, ['path']),
-  tool('coreldraw_export_file', 'Export to a NEW PNG, PDF or SVG path. PNG/SVG export the current page; PDF uses the selected document PDF settings. PNG dimensions are pixels; omitted dimensions use native defaults. File signatures are checked before no-overwrite publication.', {
-    path: filePath, format: { type: 'string', enum: ['png', 'pdf', 'svg'] }, ...raster,
+  tool('coreldraw_export_file', 'Export to a NEW PNG, PDF or SVG path. PNG/SVG export the current page; PDF can use existing settings or explicit temporary PDF presets, page ranges, color mode, spot handling, bleed, marks and font options. PDF settings are verified by readback and restored. File signatures are checked before no-overwrite publication. PDF/X conformance and physical separations are not verified.', {
+    path: filePath, format: { type: 'string', enum: ['png', 'pdf', 'svg'] }, ...raster, pdf,
   }, ['path', 'format']),
   tool('coreldraw_preview', 'Export a current-page PNG preview to a NEW absolute .png path and return it as an MCP image. Parent directory must exist; native raster export support is required.', { path: filePath, ...raster }, ['path']),
 ];
+
+// SDK 23 PDFVBASettings uses native numeric enums and bleed in tens of microns.
+// Apply only the values in these recipes, independently of localized preset names.
+const pdfPresets = {
+  screen: { pdfVersion: 8, ColorMode: 0, OutputSpotColorsAs: 1, EmbedFonts: true },
+  'pdfx-1a': { pdfVersion: 4, ColorMode: 1, OutputSpotColorsAs: 0, Overprints: true, EmbedFonts: true },
+  'pdfx-4': { pdfVersion: 10, ColorMode: 1, OutputSpotColorsAs: 0, Overprints: true, EmbedFonts: true },
+};
+
+function pdfOverrides(options) {
+  const values = { ...pdfPresets[options.preset] };
+  if (options.scope !== undefined) values.PublishRange = { document: 0, page: 1, selection: 2, range: 3 }[options.scope];
+  if (options.pageRange !== undefined) values.PageRange = options.pageRange;
+  if (options.colorMode !== undefined) values.ColorMode = { rgb: 0, cmyk: 1, grayscale: 2, native: 3 }[options.colorMode];
+  if (options.spotColors !== undefined) values.OutputSpotColorsAs = { preserve: 0, rgb: 1, cmyk: 2, grayscale: 3 }[options.spotColors];
+  for (const [argument, setting] of Object.entries({
+    textAsCurves: 'TextAsCurves', embedFonts: 'EmbedFonts', cropMarks: 'CropMarks',
+    registrationMarks: 'RegistrationMarks', preserveOverprints: 'Overprints',
+  })) {
+    if (options[argument] !== undefined) values[setting] = options[argument];
+  }
+  if (options.bleedMm !== undefined) {
+    values.Bleed = Math.round(options.bleedMm * 100);
+    values.IncludeBleed = options.bleedMm > 0;
+  }
+  if (options.colorDpi !== undefined) {
+    values.ColorResolution = options.colorDpi;
+    values.DownsampleColor = true;
+  }
+  return values;
+}
+
+function pdfBody(options) {
+  const values = pdfOverrides(options);
+  if (!Object.keys(values).length) {
+    return `var pdfSettingsApplied = {};
+      try { doc.PublishToPDF(__corelOutputPath); }
+      catch (error) { throw new Error('PDF export unsupported or failed: ' + String(error.message || error)); }`;
+  }
+  if ((options.scope === 'range') !== (options.pageRange !== undefined)) throw new Error('PDF pageRange is required for range scope and allowed only with that scope');
+  return `
+      var pdfSettingsApplied = ${JSON.stringify(values)};
+      var settings = doc.PDFSettings;
+      if (!settings) throw new Error('Native PDFOptions are unavailable');
+      if (pdfSettingsApplied.PublishRange === 2 && !doc.Selection().Shapes.Count) throw new Error('No selected objects to publish');
+      if (pdfSettingsApplied.PageRange !== undefined) {
+        var pageCount = doc.Pages.Count;
+        var ranges = pdfSettingsApplied.PageRange.split(',');
+        for (var r = 0; r < ranges.length; r++) {
+          var endpoints = ranges[r].split('-'), first = Number(endpoints[0]), last = Number(endpoints[endpoints.length - 1]);
+          if (!isFinite(first) || !isFinite(last) || first < 1 || last < first || last > pageCount) {
+            throw new Error('PDF page range is reversed or outside the selected document');
+          }
+        }
+      }
+      // Compatibility can change other options. Snapshot readable scalar settings
+      // and restore in dependency order, with the format restored first.
+      var before = {};
+      var knownSettings = ['pdfVersion','ColorMode','OutputSpotColorsAs','ColorProfile','UseColorProfile','Overprints','OverprintBlackLimit',
+        'PublishRange','PageRange','BitmapCompression','ComplexFillsAsBitmaps','ColorResolution','GrayResolution','MonoResolution',
+        'DownsampleColor','DownsampleGray','DownsampleMono','JPEGQualityFactor','JP2QualityFactor','FountainSteps','EmbedBaseFonts',
+        'EmbedFonts','SubsetFonts','SubsetPct','ProtectedTextAsCurves','TextAsCurves','TextExportMode','TrueTypeToType1','Bleed',
+        'IncludeBleed','CropMarks','RegistrationMarks','DensitometerScales','FileInformation','CompressText','Bookmarks','Hyperlinks',
+        'Halftones','Linearize','MaintainOPILinks','Encoding','EPSAs','Startup','Thumbnails','EmbedFilename','EmbedFile',
+        'Author','Subject','Keywords','EncryptType','ContentCopyingAllowed','PrintPermissions','EditPermissions'];
+      function readSetting(key) { try { return settings[key]; } catch (error) { return undefined; } }
+      for (var i = 0; i < knownSettings.length; i++) {
+        var key = knownSettings[i], prior = readSetting(key);
+        if (typeof prior === 'number' && isFinite(prior) || typeof prior === 'boolean' || typeof prior === 'string') before[key] = prior;
+      }
+      for (var key in pdfSettingsApplied) {
+        if (!Object.prototype.hasOwnProperty.call(before, key)) throw new Error('Native PDF setting unavailable: ' + key);
+      }
+      try {
+        for (var key in pdfSettingsApplied) settings[key] = pdfSettingsApplied[key];
+        for (var key in pdfSettingsApplied) {
+          if (readSetting(key) !== pdfSettingsApplied[key]) throw new Error('Native PDF setting was not accepted: ' + key);
+        }
+        doc.PublishToPDF(__corelOutputPath);
+      } finally {
+        var restoreErrors = [];
+        for (var key in before) {
+          try {
+            if (readSetting(key) !== before[key]) settings[key] = before[key];
+          } catch (error) { restoreErrors.push(key); }
+        }
+        for (var key in before) if (readSetting(key) !== before[key] && restoreErrors.indexOf(key) < 0) restoreErrors.push(key);
+        if (restoreErrors.length) throw new Error('PDF settings restoration could not be verified: ' + restoreErrors.join(', '));
+      }
+  `;
+}
 
 async function newOutput(path, extension) {
   if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Output path must be absolute');
@@ -84,6 +187,7 @@ export async function buildFileOperation(name, args = {}) {
   const format = name === 'coreldraw_preview' ? 'png' : args.format;
   if (!['png', 'pdf', 'svg'].includes(format)) throw new Error('Export format must be png, pdf or svg');
   if (format !== 'png' && Object.keys(raster).some(key => args[key] !== undefined)) throw new Error('Raster options are supported only for PNG export');
+  if (format !== 'pdf' && args.pdf !== undefined) throw new Error('PDF options are supported only for PDF export');
   await newOutput(args.path, format);
   // Mac JavaScript's native dispatcher silently ignores calls with omitted
   // object arguments. Use concrete structures for both Export overloads.
@@ -105,10 +209,7 @@ export async function buildFileOperation(name, args = {}) {
         if (args.height !== undefined) exportOptions.SizeY = args.height;
         doc.Export(__corelOutputPath, 802, 1, exportOptions, paletteOptions);
       } catch (error) { throw new Error('PNG export unsupported or failed: ' + String(error.message || error)); }
-    ` : format === 'pdf' ? `
-      try { doc.PublishToPDF(__corelOutputPath); }
-      catch (error) { throw new Error('PDF export unsupported or failed: ' + String(error.message || error)); }
-    ` : `
+    ` : format === 'pdf' ? pdfBody(args.pdf || {}) : `
       try {
         ${exportOptions}
         doc.Export(__corelOutputPath, 1345, 1, exportOptions, paletteOptions);
@@ -116,5 +217,5 @@ export async function buildFileOperation(name, args = {}) {
       catch (error) { throw new Error('SVG export unsupported or failed: ' + String(error.message || error)); }
     `;
   return { mutates: false, label: name === 'coreldraw_preview' ? 'Preview current page' : 'Export current page', exportPath: args.path, format,
-    preview: name === 'coreldraw_preview', body: method + `\nreturn {exportedPath: __corelOutputPath, document: describeDocument(doc), format: '${format}'};` };
+    preview: name === 'coreldraw_preview', body: method + `\nreturn {exportedPath: __corelOutputPath, document: describeDocument(doc), format: '${format}'${format === 'pdf' ? ', pdfSettingsApplied: pdfSettingsApplied, separationVerified: false' : ''}};` };
 }

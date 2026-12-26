@@ -43,6 +43,7 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
     }
     var validTarget: Bool { !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (Int(port).map { (1...65535).contains($0) } ?? false) }
     var canSend: Bool { !busy && job != nil && sha256.count == 64 && validTarget && aligned && panelMatched && deviceVerified }
+    var isCalibrationJob: Bool { job?.source.documentId == "example:ce8000-pen-calibration" }
     func resetAcknowledgments() { aligned = false; panelMatched = false; deviceVerified = false }
     private func call(_ arguments: [String]) async throws -> [String: Any] {
         guard FileManager.default.isExecutableFile(atPath: node) else { throw JobError.invalid("Node could not be found at \(node). Rebuild the app with an installed Node 22 or newer.") }
@@ -74,12 +75,12 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
             self.status = self.documents.isEmpty ? "No open CorelDRAW documents. Open your source artwork in CorelDRAW, then refresh." : "Choose the source document and cut layer, then prepare a new page."
         }
     }
-    private func outputURL(title: String, name: String, json: Bool) -> URL? {
+    private func outputURL(title: String, name: String, type: UTType) -> URL? {
         let panel = NSSavePanel()
         panel.title = title
         panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
-        panel.allowedContentTypes = json ? [.json] : [.data]
+        panel.allowedContentTypes = [type]
         panel.message = "Choose a new filename. Existing files are never replaced."
         return panel.runModal() == .OK ? panel.url : nil
     }
@@ -100,13 +101,15 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
         guard let object = result["job"], JSONSerialization.isValidJSONObject(object) else { throw JobError.invalid("Inspection did not return a validated job.") }
         let validated = try CutJob.load(JSONSerialization.data(withJSONObject: object))
         job = validated; jobURL = url; sha256 = hash; resetAcknowledgments()
-        status = "Job validated. Print the prepared page at 100%, then complete manual four-point alignment at the cutter."
+        status = isCalibrationJob
+            ? "Calibration job loaded. Export its reference sheet and print it at actual size. Use a pen for the plot."
+            : "Job validated. Print the prepared page at 100%, then complete manual four-point alignment at the cutter."
     }
     func prepare() {
         guard !document.isEmpty, let width = Double(sheetWidth), let height = Double(sheetHeight), width.isFinite, height.isFinite, width > 0, height > 0 else {
             isError = true; status = "Select a CorelDRAW document and enter positive sheet dimensions in millimeters."; return
         }
-        guard let url = outputURL(title: "Save Prepared Cut Job", name: "cut-job.json", json: true) else { return }
+        guard let url = outputURL(title: "Save Prepared Cut Job", name: "cut-job.json", type: .json) else { return }
         resetAcknowledgments()
         let args = ["prepare-corel", "--document", document, "--cut-layer", cutLayer, "--sheet-width", sheetWidth, "--sheet-height", sheetHeight, "--output", url.path]
         perform("Preparing a new CorelDRAW page and registration marks…") {
@@ -116,14 +119,43 @@ struct CorelDocument: Identifiable { let id: String; let name: String }
         }
     }
     func demo() {
-        guard let url = outputURL(title: "Save Offline Example Job", name: "graphtec-example.json", json: true) else { return }
+        guard let url = outputURL(title: "Save Offline Example Job", name: "graphtec-example.json", type: .json) else { return }
         resetAcknowledgments()
         perform("Creating an offline example…") { _ = try await self.call(["demo", "--output", url.path]); try await self.load(url); self.status = "Offline example loaded. No CorelDRAW or cutter action was performed." }
     }
+    func calibration() {
+        guard let url = outputURL(title: "Save Pen Calibration Job", name: "ce8000-pen-calibration.json", type: .json) else { return }
+        resetAcknowledgments()
+        perform("Creating the offline calibration job…") {
+            _ = try await self.call(["calibration", "--output", url.path])
+            try await self.load(url)
+        }
+    }
+    func exportCalibrationSheet() {
+        guard isCalibrationJob, let jobURL,
+              let url = outputURL(title: "Export Calibration Reference Sheet", name: "ce8000-calibration-sheet.svg", type: .svg) else { return }
+        perform("Exporting the calibration reference sheet…") {
+            _ = try await self.call(["export-calibration-sheet", "--job", jobURL.path, "--output", url.path])
+            self.status = "Reference sheet saved to \(url.lastPathComponent). Print at actual size and measure the 10 mm square before aligning."
+        }
+    }
     func export() {
-        guard let jobURL, let url = outputURL(title: "Export Cut Paths as GP-GL", name: "cut-paths.gpgl", json: false) else { return }
+        guard let jobURL, let url = outputURL(title: "Export Cut Paths as GP-GL", name: "cut-paths.gpgl", type: .data) else { return }
         let args = ["export-gpgl", "--job", jobURL.path, "--output", url.path, "--step", step]
         perform("Exporting cut paths…") { let result = try await self.call(args); self.status = "Exported \(result["bytes"] ?? "") bytes to \(url.lastPathComponent). Registration marks and artwork are not cut." }
+    }
+    func plan() {
+        guard let jobURL else { return }
+        let args = ["plan-gpgl", "--job", jobURL.path, "--step", step]
+        perform("Checking GP-GL geometry offline…") {
+            let result = try await self.call(args)
+            guard result["sha256"] as? String == self.sha256,
+                  let bytes = result["bytes"] as? Int, let rounding = result["maxAxisRoundingMm"] as? Double else {
+                throw JobError.invalid("Reopen the job before checking its GP-GL output.")
+            }
+            let error = String(format: "%.4f", rounding)
+            self.status = "Offline GP-GL check passed. \(bytes) bytes, maximum rounding \(error) mm per axis."
+        }
     }
     func probe() {
         guard validTarget else { return }
@@ -169,8 +201,17 @@ struct SenderView: View {
                 }
                 Spacer()
                 Button("Open Job…", action: model.openJob)
-                Button("Example Job…", action: model.demo)
-                Button("Export GP-GL…", action: model.export).disabled(model.job == nil)
+                Menu("Examples") {
+                    Button("Example Job…", action: model.demo)
+                    Button("10 mm Pen Calibration…", action: model.calibration)
+                }
+                Menu("GP-GL and Print Files") {
+                    Button("Check GP-GL Offline", action: model.plan)
+                    Button("Export GP-GL…", action: model.export)
+                    if model.isCalibrationJob {
+                        Button("Export Calibration Reference Sheet…", action: model.exportCalibrationSheet)
+                    }
+                }.disabled(model.job == nil)
             }.padding(20).disabled(model.busy)
             Divider()
             HSplitView {

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import {mkdtemp,readFile,writeFile,utimes,rm} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createJob,encodeGPGL} from '../graphtec/job.mjs';
@@ -14,6 +15,11 @@ test('job files are no-clobber and inspect returns an exact byte SHA256',async t
   assert.equal(saved.sha256,inspected.sha256);assert.match(inspected.sha256,/^[a-f0-9]{64}$/);
   assert.equal(inspected.summary.pathCount,1);assert.equal(inspected.hardwareVerified,false);
   const before=await readFile(path);await assert.rejects(api.saveJob(path,job()),/exist|overwrite/i);assert.deepEqual(await readFile(path),before);
+});
+test('job inspection rejects a named pipe without waiting for a writer',async t=>{
+  const dir=await fixture(t),path=join(dir,'job.fifo');
+  execFileSync('mkfifo',[path],{timeout:2000});
+  await assert.rejects(api.inspectJob(path),/regular file/);
 });
 test('invalid job and missing send confirmations never contact the target',async t=>{
   const dir=await fixture(t),path=join(dir,'job.json');const saved=await api.saveJob(path,job());let connections=0;

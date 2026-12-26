@@ -85,6 +85,69 @@ test('exports use staging output and documented format-specific methods', async 
   assert.equal(preview.format, 'png');
 });
 
+test('PDF print preset applies verified settings and restores coupled Corel settings after publishing', async t => {
+  const dir = await directory(t);
+  const args = {
+    path: join(dir, 'press.pdf'), format: 'pdf',
+    pdf: { preset: 'pdfx-4', scope: 'range', pageRange: '2-3', spotColors: 'preserve', bleedMm: 3, cropMarks: true, colorDpi: 300 },
+  };
+  const operation = await buildFileOperation('coreldraw_export_file', args);
+  const initial = { pdfVersion: 8, ColorMode: 0, OutputSpotColorsAs: 1, EmbedFonts: false, Overprints: false,
+    PublishRange: 0, PageRange: '1', Bleed: 0, IncludeBleed: false, CropMarks: false,
+    GrayResolution: 98, ColorResolution: 150, DownsampleColor: false };
+  const backing = { ...initial };
+  const settings = new Proxy(backing, {
+    set(object, key, value) {
+      object[key] = value;
+      if (key === 'pdfVersion') object.GrayResolution = 300;
+      return true;
+    },
+  });
+  let exportedSettings;
+  const doc = { PDFSettings: settings, Pages: { Count: 3 }, PublishToPDF() { exportedSettings = { ...settings }; } };
+  const result = execute(operation.body, { args, doc, __corelOutputPath: '/private/press.pdf', describeDocument: () => ({ id: 'name:Art' }) });
+  const expected = { pdfVersion: 10, ColorMode: 1, OutputSpotColorsAs: 0, EmbedFonts: true, Overprints: true,
+    PublishRange: 3, PageRange: '2-3', Bleed: 300, IncludeBleed: true, CropMarks: true, ColorResolution: 300, DownsampleColor: true };
+  assert.deepEqual(JSON.parse(JSON.stringify(result.pdfSettingsApplied)), expected);
+  assert.deepEqual(exportedSettings, { ...expected, GrayResolution: 300 });
+  assert.deepEqual(backing, initial);
+  assert.equal(result.separationVerified, false);
+  assert.equal(operation.mutates, false);
+});
+
+test('PDF refuses invalid range, unavailable setting, and silent setter before publishing', async t => {
+  const dir = await directory(t);
+  const base = { path: join(dir, 'press.pdf'), format: 'pdf' };
+  const inputs = [
+    [{ scope: 'range', pageRange: '2-4' }, { PublishRange: 0, PageRange: '1' }, /outside the selected document/],
+    [{ scope: 'selection' }, { PublishRange: 0 }, /No selected objects/],
+    [{ textAsCurves: true }, {}, /setting unavailable: TextAsCurves/],
+    [{ colorMode: 'cmyk', textAsCurves: true }, new Proxy({ ColorMode: 0, TextAsCurves: false }, {
+      set(object, key, value) { if (key !== 'TextAsCurves') object[key] = value; return true; },
+    }), /setting was not accepted: TextAsCurves/],
+  ];
+  for (const [pdf, PDFSettings, error] of inputs) {
+    const args = { ...base, pdf };
+    const operation = await buildFileOperation('coreldraw_export_file', args);
+    const before = { ...PDFSettings };
+    const doc = { Pages: { Count: 3 }, PDFSettings, Selection: () => ({ Shapes: { Count: 0 } }), PublishToPDF() { assert.fail('sent an unverified PDF'); } };
+    assert.throws(() => execute(operation.body, { args, doc, __corelOutputPath: '/private/press.pdf' }), error);
+    assert.deepEqual({ ...PDFSettings }, before);
+  }
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { ...base, pdf: { scope: 'page', pageRange: '2-4' } }), /range scope/);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { ...base, path: join(dir, 'press.svg'), format: 'svg', pdf: {} }), /only for PDF/);
+});
+
+test('PDF restoration also runs after native publishing failure', async t => {
+  const dir = await directory(t);
+  const args = { path: join(dir, 'press.pdf'), format: 'pdf', pdf: { spotColors: 'preserve' } };
+  const operation = await buildFileOperation('coreldraw_export_file', args);
+  const PDFSettings = { OutputSpotColorsAs: 1 };
+  const doc = { PDFSettings, PublishToPDF() { assert.equal(PDFSettings.OutputSpotColorsAs, 0); throw new Error('native publishing failed'); } };
+  assert.throws(() => execute(operation.body, { args, doc, __corelOutputPath: '/private/press.pdf' }), /native publishing failed/);
+  assert.equal(PDFSettings.OutputSpotColorsAs, 1);
+});
+
 test('native methods may be callable even when a JS typeof lookup reports undefined', async t => {
   const dir = await directory(t);
   const op = await buildFileOperation('coreldraw_export_file', { path: join(dir, 'art.svg'), format: 'svg' });

@@ -1,6 +1,6 @@
 {
   "name": "coreldraw-mcp-macos",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Local stdio MCP bridge for CorelDRAW on macOS",
@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/bridge.mjs && node --check src/document.mjs && node --check src/editor.mjs && node --check src/files.mjs && node --check src/inspection.mjs && node --check src/object-operations.mjs && node --check src/pages.mjs && node --check src/server.mjs && node --check src/tools.mjs && node --check src/workflows.mjs && node --check graphtec/cli.mjs && node --check graphtec/corel.mjs && node --check graphtec/job.mjs && node --check graphtec/prepare.mjs && node --check graphtec/service.mjs && node --check graphtec/transport.mjs",
+    "check": "node --check src/advanced-artwork.mjs && node --check src/advanced-style.mjs && node --check src/bridge.mjs && node --check src/document.mjs && node --check src/document-lifecycle.mjs && node --check src/editor.mjs && node --check src/files.mjs && node --check src/inspection.mjs && node --check src/object-labels.mjs && node --check src/object-operations.mjs && node --check src/pages.mjs && node --check src/print-production.mjs && node --check src/server.mjs && node --check src/tools.mjs && node --check src/workflows.mjs && node --check graphtec/cli.mjs && node --check graphtec/corel.mjs && node --check graphtec/job.mjs && node --check graphtec/prepare.mjs && node --check graphtec/service.mjs && node --check graphtec/transport.mjs",
     "native:consolidation": "node examples/accept-consolidation.mjs",
     "sender": "node graphtec/cli.mjs",
     "sender:build": "./scripts/build-sender.sh",

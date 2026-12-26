@@ -2,10 +2,13 @@
 import { CorelBridge } from './bridge.mjs';
 import { buildOperation, tools } from './tools.mjs';
 import { open } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { prepareJobFile } from '../graphtec/prepare.mjs';
+import { inspectJob, planJobProgram } from '../graphtec/service.mjs';
+import { runObjectLabelOperation } from './object-labels.mjs';
 
 const versions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
+const { name: serverName, version: serverVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const maxBytes = 1024 * 1024;
 let initialized = false;
 let buffer = Buffer.alloc(0);
@@ -18,14 +21,28 @@ const resources = [
 const reference = `CorelDRAW 2021 Mac local Swift Accessibility bridge.
 List documents first and pass document ids (path:... or name:...). Multiple open documents require explicit mutation targets; save_as always requires a target.
 Object tools use numeric StaticID values returned by list_objects. IDs last only for native object lifetimes; refresh after reopen or conversion.
-Logical shape labels may exist only in JSON manifests on this Mac; native shape Name writes can be silently ignored. Text size uses points; geometry uses document units.
+Use save_object_labels and resolve_object_labels to refresh logical label IDs after reopening the same unchanged saved CDR. CorelDRAW can ignore native shape name writes. Text size uses points; geometry uses document units.
 Read tools do not edit artwork. Native calls require the running licensed app, unlocked desktop, Accessibility access and the Scripts inspector. Existing unrelated dialogs are left open.
-Edits use named Undo groups, not transactions. Check isError, partial and completed results. Never automatically retry an uncertain mutation. Recovery requires inspecting artwork and quitting CorelDRAW before the helper recover command.
-Save/export refuse existing outputs. Raw run_javascript is trusted unrestricted Corel code; these structured restrictions do not apply to it.
+Edits use named Undo groups, not transactions. Check isError, partial and completed results. Never automatically retry an uncertain mutation. Inspect artwork and quit CorelDRAW before calling recover_bridge or the helper recover command.
+Save As and export require new paths. save_document writes only the explicitly selected drawing to its existing CDR. Raw run_javascript is trusted unrestricted Corel code with its native access.
 Production checks use pass/fail/unknown: incomplete or unavailable evidence is never a verified pass. Other Corel versions and all option combinations remain unverified.`;
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const failure = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const success = (id, result) => send({ jsonrpc: '2.0', id, result });
+
+async function executeOperation(operation, signal) {
+  if (operation.graphtec) return prepareJobFile(bridge, operation.graphtec, { signal });
+  if (operation.graphtecPreflight) {
+    const { path, stepMm } = operation.graphtecPreflight;
+    const inspected = await inspectJob(path);
+    const { data, ...report } = planJobProgram(inspected, stepMm ?? 0.025);
+    return { path: inspected.path, ...report };
+  }
+  if (operation.status) return bridge.status(signal);
+  if (operation.recovery) return bridge.recover(signal);
+  if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, { signal });
+  return bridge.run(operation.code, { ...operation, signal });
+}
 
 async function dispatch(message) {
   if (!message || typeof message !== 'object' || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string' ||
@@ -46,7 +63,7 @@ async function dispatch(message) {
     success(id, {
       protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions.at(-1),
       capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
-      serverInfo: { name: 'coreldraw-mcp-macos', version: '0.4.0' },
+      serverInfo: { name: serverName, version: serverVersion },
       instructions: 'Local CorelDRAW Mac JavaScript bridge. Requires running CorelDRAW, unlocked desktop, English UI, and Accessibility permission. List documents first and pass the returned document id; edits require explicit targeting when multiple documents are open and saves always do. Ids change after Save As/rename. Structured edits use Undo command groups, not rollback; batches report partial failures. UI execution is serialized. Cancellation after dispatch keeps observing until result or deadline; inspect before retrying a timeout. Native JavaScript uses host, not Node/browser APIs. The raw JavaScript tool retains unrestricted native behavior.',
     });
     return;
@@ -68,9 +85,7 @@ async function dispatch(message) {
   requests.set(id, controller);
   try {
     const operation = await buildOperation(params.name, Object.hasOwn(params, 'arguments') ? params.arguments : {});
-    const result = operation.graphtec ? await prepareJobFile(bridge,operation.graphtec,{signal:controller.signal})
-      : operation.status ? await bridge.status(controller.signal)
-      : await bridge.run(operation.code, { ...operation, signal: controller.signal });
+    const result = await executeOperation(operation, controller.signal);
     const content = [{ type: 'text', text: JSON.stringify(result) }];
     if (operation.preview && result.previewPath) {
       const file = await open(result.previewPath, constants.O_RDONLY | constants.O_NOFOLLOW);

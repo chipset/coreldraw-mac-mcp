@@ -1,6 +1,6 @@
 # CorelDRAW MCP for macOS
 
-A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage pages and layers, personalize artwork, inspect production details, and save or export through **48 tools**.
+A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **71 tools**.
 
 The server uses Node.js built-ins and a small Swift Accessibility helper to run JavaScript through CorelDRAW's Scripts inspector. Your MCP client starts it on demand over **stdio**; there is no web service to deploy or listening port to configure.
 
@@ -10,6 +10,8 @@ Version 0.4.0 adds a **Graphtec Sender** Mac app and CorelDRAW registration-mark
 preparation. It copies artwork to a new page, adds printable Type 2 marks, and keeps
 the cut paths nonprinting. The sender previews and exports jobs and can send
 geometry over TCP after manual four-point alignment on the CE8000.
+
+Version 0.5.0 adds offline GP-GL preflight and a 10 mm pen calibration job with a printable reference sheet. `coreldraw_preflight_graphtec_job` reports the quantized plot bounds, maximum rounding error, and program digest from a saved job without contacting the plotter.
 
 ```sh
 ./scripts/build-sender.sh
@@ -134,24 +136,28 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 
 | Group | Tools |
 | --- | --- |
-| Documents and scripting | `coreldraw_status`, `coreldraw_list_documents`, `coreldraw_inspect_document`, `coreldraw_create_document`, `coreldraw_run_javascript` |
+| Documents and scripting | `coreldraw_status`, `coreldraw_recover_bridge`, `coreldraw_list_documents`, `coreldraw_inspect_document`, `coreldraw_create_document`, `coreldraw_open_document`, `coreldraw_activate_document`, `coreldraw_close_document`, `coreldraw_save_document`, `coreldraw_undo`, `coreldraw_redo`, `coreldraw_run_javascript` |
 | Geometry and layers | `coreldraw_create_rectangle`, `coreldraw_create_ellipse`, `coreldraw_create_text`, `coreldraw_create_path`, `coreldraw_create_polygon`, `coreldraw_list_layers`, `coreldraw_create_layer` |
 | Styling and layout | `coreldraw_list_objects`, `coreldraw_select_objects`, `coreldraw_style_objects`, `coreldraw_style_text`, `coreldraw_transform_objects`, `coreldraw_arrange_objects`, `coreldraw_group_objects`, `coreldraw_order_objects`, `coreldraw_combine_shapes`, `coreldraw_contour` |
 | Files and previews | `coreldraw_save_as`, `coreldraw_import_file`, `coreldraw_export_file`, `coreldraw_preview` |
 | Reusable workflows | `coreldraw_set_units`, `coreldraw_add_dimension`, `coreldraw_set_cut_line`, `coreldraw_create_scene`, `coreldraw_personalize_batch`, `coreldraw_scene_batch` |
 | Pages and layer control | `coreldraw_list_pages`, `coreldraw_add_pages`, `coreldraw_activate_page`, `coreldraw_set_page_size`, `coreldraw_rename_page`, `coreldraw_activate_layer`, `coreldraw_set_layer_properties` |
 | Object and text operations | `coreldraw_duplicate_objects`, `coreldraw_delete_objects`, `coreldraw_convert_to_curves`, `coreldraw_get_text`, `coreldraw_set_text` |
-| Inspection and production | `coreldraw_find_objects`, `coreldraw_inspect_curve`, `coreldraw_production_preflight` |
-| Graphtec print-and-cut | `coreldraw_prepare_graphtec_job` |
+| Artwork editing and cutting | `coreldraw_trace_bitmap`, `coreldraw_edit_curve_nodes`, `coreldraw_join_curve_nodes`, `coreldraw_simplify_curve`, `coreldraw_create_exterior_cut` |
+| Advanced styling | `coreldraw_set_fountain_fill`, `coreldraw_create_drop_shadow`, `coreldraw_inspect_powerclip`, `coreldraw_add_to_powerclip`, `coreldraw_extract_powerclip` |
+| Inspection and production | `coreldraw_find_objects`, `coreldraw_inspect_curve`, `coreldraw_production_preflight`, `coreldraw_list_spot_palettes`, `coreldraw_inspect_print_colors`, `coreldraw_apply_spot_color` |
+| Object labels | `coreldraw_save_object_labels`, `coreldraw_resolve_object_labels` |
+| Graphtec print-and-cut | `coreldraw_prepare_graphtec_job`, `coreldraw_preflight_graphtec_job` |
 
 ### Files and previews
 
 - `coreldraw_save_as` saves to a **new absolute `.cdr` path** with an existing parent directory. It uses native overwrite protection and verifies the resulting association and CDR bytes.
+- `coreldraw_save_document` saves an exact `path:` CDR in place. A modified drawing must become clean and the file must show evidence of a write. `coreldraw_close_document` requires a clean drawing. Lifecycle calls still need the running Scripts inspector.
 - `coreldraw_import_file` imports nonempty regular local CDR, PDF, SVG, PNG, or JPEG files. Symbolic-link sources are refused.
-- `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG use the active page; PDF uses the drawing's existing PDF settings, which may cover multiple pages. PNG supports pixel dimensions, DPI, and transparency options.
+- `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG use the active page. PDF can use the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PDF signatures establish file format only. PDF/X conformance and output plates require independent verification.
 - `coreldraw_preview` writes a new PNG and returns an MCP image plus metadata. Inline images are limited to 16 MiB.
 
-Structured saves, exports, and previews **refuse existing targets**. Exports use private staging files, verify format bytes, then publish without replacing files. Choose a fresh filename for each output. These checks do not establish visual correctness.
+Save As, export, and preview **require new destinations**. Exports stage and check format bytes before publishing. Confirm the visual result separately when artwork fidelity matters.
 
 ### Limits and production checks
 
@@ -159,15 +165,19 @@ Object duplication, deletion, conversion to curves, and text replacement accept 
 
 Object inventory returns at most 1,000 objects and reports truncation. `coreldraw_get_text` defaults to 10,000 characters and allows up to 30,000; check `length` and `truncated`. Mutation summaries shorten names and text to 64 characters. Page lists are paginated with a maximum of 100 items per call and a `nextOffset` cursor.
 
-Inspection and preflight have traversal, pagination, and byte bounds. An incomplete scan cannot pass preflight. Production preflight checks active-page objects and nested groups, with exclusions including font substitution, duplicate geometry, PowerClip contents, and other pages. Bitmap DPI remains **unknown**: bounding boxes cannot prove the absence of shear or inherited transforms. `estimatedDpiX/Y` values are estimates, not verified effective resolution. A pass applies only to the reported scope and checks; it is not fabrication certification.
+Inspection and preflight have traversal, pagination, and byte bounds. The default scope is the active page and its groups. Opt in to `pages` or `allPages`, `includePowerClips`, `checkFonts`, and `checkDuplicateGeometry`. Font checks verify current availability and leave substitution history unknown. Duplicate checks cover exact supported line and Bézier geometry. Bitmap DPI remains unknown when the native data cannot establish the effective pixel geometry. A pass applies to the reported scope and checks.
 
-Dimension annotations are editable lines and text, not associative measurements. Cut-line styling does not configure a cutter, materials, compensation, or machine settings.
+Dimension annotations are editable lines and text. The exterior cut tool checks for one closed path and creates a separate curve. Spot-ink tools apply and read back named native swatches. Machine settings and physical output are verified at the cutter or by the print provider.
+
+CorelDRAW 2021 on Mac confirmed a three-stop linear fountain fill, a native drop shadow, and a one-loop exterior cut with a 2 mm offset. Mesh-fill and bevel authoring have no verified scripting path on this installation. PowerClip edits target top-level objects, and inspection can also read grouped frames. Native coverage for the new wrappers is partial.
 
 ### Reusable names and personalization
 
 On the tested Mac release, native shape-name writes are silently ignored and custom ObjectData string writes are unsupported. Creation responses preserve logical labels with `namePersistence:"manifest"` and report the actual `nativeName`. Save scene responses as JSON manifests alongside the CDR; those labels have no CDR persistence guarantee.
 
 Scenes return `groupId`, `namedShapes`, and `textFields`. Pass the returned `textFields` as `personalize_batch.fields` to identify text explicitly. StaticIDs can change after reopening; inspect the drawing and rebuild the manifest before reusing it. See [editor examples](docs/editor-expansion.md) for paths, styles, templates, JSON scenes, and personalization.
+
+After saving a clean CDR, pass the scene's `namedShapes` as `labels` to `coreldraw_save_object_labels`. Include `groupId` if the labels belong to a personalization group. After reopening, `coreldraw_resolve_object_labels` can refresh the IDs for the same unchanged CDR and recorded page. Activate the returned page before using those IDs. Create a fresh manifest after changing the drawing.
 
 ## Execution, errors, and recovery
 
@@ -179,7 +189,7 @@ Native execution is serialized across server instances. Stdout carries MCP messa
 
 1. Inspect the drawing and save any work you need.
 2. **Quit CorelDRAW.** Recovery refuses while it is running.
-3. From the repository root, clear the interlock:
+3. Call `coreldraw_recover_bridge` or clear the interlock from the repository root in the logged-in macOS desktop session:
 
    ```sh
    native/coreldraw-bridge recover com.corel.coreldrawsuite.2021.coreldraw
