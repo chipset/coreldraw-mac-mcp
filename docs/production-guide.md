@@ -114,6 +114,8 @@ node examples/client.mjs coreldraw_document_fonts '{"document":"name:Stickers","
 
 The check reads the font of every character in every text object, including text inside groups and PowerClips, so a single word in a different font is caught. The result lists each font, whether it is installed, and the object ids that use it.
 
+CorelDRAW's script font list leaves out some installed fonts, such as Courier, which is built into macOS but hidden from font lists. Before calling a font missing, the check asks macOS whether it can open a font by that name; fonts found that way show `installedBy: "macos"`.
+
 - `status: "pass"` — every font is installed.
 - `status: "fail"` — the `missing` list names fonts that are not installed. CorelDRAW is showing a substitute, and the print will not match the design. Install the font, or convert that text to curves on a machine that has it.
 - `status: "unknown"` — some text could not be read character by character; see `incomplete`.

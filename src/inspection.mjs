@@ -1,4 +1,5 @@
 import { defineTool } from './tool-schema.mjs';
+import { macFontLookup } from './fonts.mjs';
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const positive = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
 const id = integer(1, Number.MAX_SAFE_INTEGER);
@@ -327,5 +328,26 @@ export function buildInspectionOperation(name, args = {}) {
   if (!name.startsWith('coreldraw_')) return null;
   const suffix = name.slice('coreldraw_'.length);
   if (!Object.hasOwn(bodies, suffix)) return null;
-  return { body: helpers + bodies[suffix], mutates: false, label: `MCP ${suffix.replaceAll('_', ' ')}` };
+  const operation = { body: helpers + bodies[suffix], mutates: false, label: `MCP ${suffix.replaceAll('_', ' ')}` };
+  if (suffix === 'production_preflight' && args.checkFonts) operation.finish = confirmPreflightFonts;
+  return operation;
+}
+
+// A font missing from CorelDRAW's script font list may still be installed (Courier is a
+// hidden macOS system font). Fonts macOS can open drop from fail to unknown, the same
+// result preflight gives every listed font, and the summary counts follow.
+export async function confirmPreflightFonts(result, lookup = macFontLookup) {
+  const failed = (result.items ?? []).filter(item => item.checks?.fonts?.status === 'fail' && item.checks.fonts.currentFontInstalled === false && item.checks.fonts.font);
+  if (!failed.length) return result;
+  const found = await lookup([...new Set(failed.map(item => item.checks.fonts.font))]);
+  if (!found) return result;
+  const summary = result.checks.fonts;
+  for (const item of failed) {
+    if (!found[item.checks.fonts.font]) continue;
+    item.checks.fonts = { ...item.checks.fonts, status: 'unknown', currentFontInstalled: true, installedBy: 'macos',
+      reason: 'Installed according to macOS, though missing from the CorelDRAW font list; substitution history is unavailable' };
+    summary.fail--; summary.unknown++; result.counts.fail--; result.counts.unknown++;
+  }
+  if (summary.fail === 0 && summary.status === 'fail') summary.status = 'unknown';
+  return result;
 }

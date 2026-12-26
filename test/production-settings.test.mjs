@@ -194,3 +194,47 @@ test('slow production tools ask for a longer timeout', async () => {
     ['coreldraw_create_barcode', { type: 'qr', data: 'x', x: 0, y: 0, width: 20 }, 90],
   ]) assert.equal((await buildOperation(name, args)).timeoutSeconds, seconds, name);
 });
+
+test('fonts missing from the CorelDRAW list are confirmed with macOS', async () => {
+  const { confirmMissingFonts } = await import('../src/fonts.mjs');
+  const native = { status: 'fail', incomplete: [], missing: ['Courier', 'Brand Sans'],
+    fonts: [{ font: 'Brand Sans', installed: false }, { font: 'Courier', installed: false }, { font: 'Helvetica', installed: true }] };
+  const asked = [];
+  let result = await confirmMissingFonts(native, async names => { asked.push(...names); return { Courier: 'Courier', 'Brand Sans': null }; });
+  assert.deepEqual(asked, ['Brand Sans', 'Courier']);
+  assert.deepEqual(result.missing, ['Brand Sans']);
+  assert.equal(result.status, 'fail');
+  assert.deepEqual(result.fonts.map(f => [f.font, f.installed, f.installedBy]), [['Brand Sans', false, undefined], ['Courier', true, 'macos'], ['Helvetica', true, 'corel']]);
+  result = await confirmMissingFonts(native, async () => ({ Courier: 'Courier', 'Brand Sans': 'Brand Sans' }));
+  assert.equal(result.status, 'pass');
+  result = await confirmMissingFonts(native, async () => null);
+  assert.equal(result.status, 'unknown');
+  assert.match(result.macFontCheck, /unavailable/);
+  const clean = { status: 'pass', incomplete: [], missing: [], fonts: [{ font: 'Helvetica', installed: true }] };
+  assert.equal(await confirmMissingFonts(clean, () => { throw new Error('not called'); }), clean);
+});
+
+test('macOS font lookup finds hidden system fonts and rejects unknown names', { skip: process.platform !== 'darwin' }, async () => {
+  const { macFontLookup } = await import('../src/fonts.mjs');
+  const found = await macFontLookup(['Courier', 'Helvetica', 'MCP Missing Font Xyz', "Quote's \"Font\""]);
+  assert.equal(found.Courier, 'Courier');
+  assert.equal(found.Helvetica, 'Helvetica');
+  assert.equal(found['MCP Missing Font Xyz'], null);
+  assert.equal(found["Quote's \"Font\""], null);
+});
+
+test('preflight font failures for fonts macOS can open become unknown', async () => {
+  const { confirmPreflightFonts, buildInspectionOperation } = await import('../src/inspection.mjs');
+  assert.equal(buildInspectionOperation('coreldraw_production_preflight', {}).finish, undefined);
+  assert.equal(buildInspectionOperation('coreldraw_production_preflight', { checkFonts: true }).finish, confirmPreflightFonts);
+  const fontCheck = font => ({ status: 'fail', currentFontInstalled: false, font, reason: 'absent' });
+  const result = {
+    items: [{ shapeId: 1, checks: { fonts: fontCheck('Courier') } }, { shapeId: 2, checks: { fonts: fontCheck('Brand Sans') } }],
+    checks: { fonts: { status: 'fail', pass: 0, fail: 2, unknown: 0 } }, counts: { pass: 0, fail: 2, unknown: 0 },
+  };
+  await confirmPreflightFonts(result, async () => ({ Courier: 'Courier', 'Brand Sans': null }));
+  assert.deepEqual(result.items.map(i => i.checks.fonts.status), ['unknown', 'fail']);
+  assert.deepEqual([result.checks.fonts.status, result.checks.fonts.fail, result.counts.unknown], ['fail', 1, 1]);
+  await confirmPreflightFonts(result, async () => ({ 'Brand Sans': 'Brand Sans' }));
+  assert.deepEqual([result.checks.fonts.status, result.checks.fonts.fail, result.counts.fail], ['unknown', 0, 0]);
+});

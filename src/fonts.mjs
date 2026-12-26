@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { defineTool } from './tool-schema.mjs';
 import { documentProperty } from './document.mjs';
 
@@ -86,5 +87,41 @@ export function buildFontOperation(name, args) {
   if (name === listName) return { mutates: false, label: 'List fonts', body: listBody, timeoutSeconds: 120 };
   if (name !== usedName) return null;
   if (args.allPages && args.pages) throw new Error('Use pages or allPages, not both');
-  return { mutates: false, label: 'Document fonts', body: usedBody, timeoutSeconds: 120 };
+  return { mutates: false, label: 'Document fonts', body: usedBody, timeoutSeconds: 120, finish: confirmMissingFonts };
+}
+
+// CorelDRAW's script font list leaves out some installed fonts. Courier, for example,
+// is a hidden macOS system font that CorelDRAW can use but does not list. Ask macOS
+// whether each unlisted name opens a font of that name before calling it missing.
+// AppKit returns nil for unknown names instead of a fallback font.
+const lookupScript = `ObjC.import('AppKit');
+function run(names) {
+  var manager = $.NSFontManager.sharedFontManager, found = {};
+  for (var i = 0; i < names.length; i++) {
+    var font = $.NSFont.fontWithNameSize(names[i], 12);
+    if (font.isNil()) font = manager.fontWithFamilyTraitsWeightSize(names[i], 0, 5, 12);
+    found[names[i]] = font.isNil() ? null : ObjC.unwrap(font.familyName);
+  }
+  return JSON.stringify(found);
+}`;
+
+export function macFontLookup(names) {
+  return new Promise(resolve => {
+    execFile('osascript', ['-l', 'JavaScript', '-e', lookupScript, ...names], { timeout: 15000, encoding: 'utf8' }, (error, stdout) => {
+      if (error) { resolve(null); return; }
+      try { resolve(JSON.parse(stdout)); } catch { resolve(null); }
+    });
+  });
+}
+
+export async function confirmMissingFonts(result, lookup = macFontLookup) {
+  const unlisted = result.fonts.filter(font => !font.installed).map(font => font.font);
+  if (!unlisted.length) return result;
+  const found = await lookup(unlisted);
+  if (!found) return { ...result, status: 'unknown', macFontCheck: 'unavailable; fonts missing from the CorelDRAW list could not be checked with macOS' };
+  const fonts = result.fonts.map(font => font.installed ? { ...font, installedBy: 'corel' }
+    : found[font.font] ? { ...font, installed: true, installedBy: 'macos' } : font);
+  const missing = fonts.filter(font => !font.installed).map(font => font.font);
+  const status = missing.length ? 'fail' : result.incomplete.length ? 'unknown' : 'pass';
+  return { ...result, fonts, missing, status };
 }
