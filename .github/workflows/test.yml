@@ -1,0 +1,29 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # The Swift helper and Sender app use AppKit, so tests need a Mac.
+    # No test here talks to CorelDRAW or a cutter; those checks stay manual.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax check
+        run: npm run check
+      - name: Node tests
+        run: npm test
+      - name: Swift helper tests
+        run: swift test --package-path native
+      - name: Graphtec Sender tests
+        run: swift test --package-path sender
+      - name: Release builds
+        run: |
+          swift build --package-path native -c release
+          swift build --package-path sender -c release
