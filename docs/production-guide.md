@@ -1,6 +1,6 @@
 # Production guide
 
-This guide covers the production features added in version 0.6.0: barcodes, extra export formats, print settings, font checks, styles, Graphtec cutting options, the activity log and workflow prompts. Each section shows what to ask your assistant and the tool call it makes, so you can also run the call yourself from the terminal.
+This guide covers the production features added in versions 0.6.0 and 0.7.0: barcodes, extra export formats, print settings, font checks, styles, CutContour PDFs for print-and-cut RIPs, sticker bleed, personalization from a CSV file, running several steps in one call, Graphtec cutting options, the activity log and workflow prompts. Each section shows what to ask your assistant and the tool call it makes, so you can also run the call yourself from the terminal.
 
 Every example assumes CorelDRAW is running with your drawing open, and that `document` is the id from `coreldraw_list_documents`. Run terminal examples from the repository root:
 
@@ -19,7 +19,7 @@ node examples/client.mjs coreldraw_list_documents '{}'
 
    Restart or reconnect your MCP client so it loads the new tools.
 
-2. **Keep CorelDRAW in front.** Each CorelDRAW call takes about 30 seconds and clicks the Scripts inspector. If another window covers it, the call fails safely with nothing run. Move the window away and ask again.
+2. **Keep CorelDRAW in front.** Each CorelDRAW call clicks the Scripts inspector and takes several seconds. If another window covers it, the call fails safely with nothing run. Move the window away and ask again. To do several things at once, ask for them together: the assistant can send them as one batch (see [Several steps in one call](#several-steps-in-one-call)).
 
 3. **Undo is your safety net.** Each change is one named Undo step in CorelDRAW (for example *MCP apply style*). After an error, read the activity log (below) before retrying.
 
@@ -32,7 +32,7 @@ Clients that support MCP prompts show these as slash commands. They chain the to
 | `prepare_print_and_cut` | Checks the cut layer, runs preflight and the font check, builds the Graphtec page and job, previews it and sets the print preset | document, job output path, optional cut layer and sheet size |
 | `preflight_for_print` | Runs preflight, the font check and the color check, then exports a print PDF if nothing failed | document, PDF output path, optional PDF preset |
 | `build_gang_sheet` | Lays out copies of your designs on a new sheet page | document, sheet size, optional quantities |
-| `personalize_from_list` | Fills a template with names or other values | document and your list |
+| `personalize_from_list` | Fills a template with names or other values | document and your list, or the path of a CSV file |
 
 In a client without prompts, ask in plain words, for example: *"Preflight my sticker sheet for print and export a PDF/X-4 to ~/Desktop/stickers.pdf."*
 
@@ -84,7 +84,7 @@ Ask: *"Show me the print settings for this drawing."*
 node examples/client.mjs coreldraw_get_print_settings '{"document":"name:Stickers"}'
 ```
 
-This lists the selected printer, every available printer, copies, page range, paper, tiling and printer marks.
+This lists the selected printer, every available printer, copies, page range, paper, placement, tiling and printer marks. `scale` says whether the page prints at 100% (`placement: "as-in-document"`) or is scaled (`"fit-to-page"`), and `pageFit` compares the page with the paper. Pass `page` to check a page other than the active one.
 
 To change settings, ask: *"Set this drawing to print page 2 on the Canon, one copy, no crop marks."*
 
@@ -92,7 +92,7 @@ To change settings, ask: *"Set this drawing to print page 2 on the Canon, one co
 node examples/client.mjs coreldraw_set_print_settings '{"document":"name:Stickers","printer":"Canon MF660C Series","printRange":"pages","pageRange":"2","copies":1,"cropMarks":false}'
 ```
 
-Every value is read back after it is set; if CorelDRAW did not accept one, the call fails and names it. Use exact printer names from the get call.
+Every value is read back after it is set; if CorelDRAW did not accept one, the call fails and names it. Use exact printer names from the get call. `placement` takes `as-in-document`, `fit-to-page` or `center`.
 
 **For print-and-cut pages**, use the preset with the page number of the prepared page:
 
@@ -100,9 +100,12 @@ Every value is read back after it is set; if CorelDRAW did not accept one, the c
 node examples/client.mjs coreldraw_set_print_settings '{"document":"name:Stickers","preset":"print-and-cut","page":2}'
 ```
 
-It prints just that page, one copy, with tiling, crop marks, registration marks, mirror and invert turned off, because extra marks or a shifted image would throw off the cutter's registration.
+It prints just that page, one copy, at **As in document (100%)**, with tiling, crop marks, registration marks, mirror and invert turned off, because scaling, extra marks or a shifted image would throw off the cutter's registration. The result's `warnings` list says when:
 
-> **Check the scale yourself.** CorelDRAW on the Mac does not let scripts read or set the print scale. In the Print dialog, choose **As in document** (100%) and make sure *Fit to page* is off before printing a print-and-cut page. Measure the printed marks against the job if you are unsure.
+- the page is larger than the paper. At 100% it would be cropped, and *Fit to page* would shrink it so the marks no longer match the cut job. Use bigger paper or a smaller page. A page that fits only turned sideways shows `needsRotation: true`; check the orientation in the Print dialog.
+- CorelDRAW did not let the script set the placement. CorelDRAW 2021 on the Mac does allow it, but other versions might not. Then choose **As in document** yourself.
+
+> **Look before you print.** The Print dialog should show **As in document** with *Fit to page* off. Measure the printed marks against the job the first time you use a new printer.
 
 ## Fonts
 
@@ -125,6 +128,8 @@ To find an installed font name, ask *"Which Helvetica fonts are installed?"*:
 ```sh
 node examples/client.mjs coreldraw_list_fonts '{"query":"helvetica"}'
 ```
+
+Reading the font list from CorelDRAW takes about a minute, so the server keeps it for 24 hours in `~/Library/Caches/coreldraw-mcp/font-list.json`. Later font lists answer at once without contacting CorelDRAW, and font checks skip the slow read. The result's `source` says whether the list came from CorelDRAW or the cache. After installing fonts, pass `"refresh": true` (or delete that file) to read the list again.
 
 ## Styles
 
@@ -152,9 +157,89 @@ Styles let you change a brand color or outline once and have every linked object
    node examples/client.mjs coreldraw_create_color_style '{"document":"name:Brand","name":"Brand Blue","color":"#143CC8"}'
    ```
 
-4. **See what the document has** with `coreldraw_list_styles`.
+4. **Color shapes with it.** Ask: *"Fill these two shapes with Brand Blue."*
 
-To restyle everything later, edit the style in CorelDRAW's **Object Styles** docker; linked objects follow. Style names starting with `~` belong to CorelDRAW and are hidden. CorelDRAW does not report color style names back to scripts on the Mac, so the list shows color styles by color only, and a duplicate color style name cannot be detected.
+   ```sh
+   node examples/client.mjs coreldraw_apply_color_style '{"document":"name:Brand","name":"Brand Blue","target":"fill","ids":[14,15]}'
+   ```
+
+   Use `"target":"outline"` for outlines. Each shape is checked to show the color, and `linked: true` confirms it follows the style. You can also pick the style by its `index` in the list from step 5.
+
+5. **See what the document has** with `coreldraw_list_styles`. Color styles are listed with their position (`index`), name and color.
+
+To restyle everything later, edit the style in CorelDRAW's **Object Styles** docker or the color style in the **Color Styles** docker; linked objects follow. In the live check, changing a color style's color recolored the shape it was applied to. Style names starting with `~` belong to CorelDRAW and are hidden.
+
+## Several steps in one call
+
+Each CorelDRAW call has a fixed cost of several seconds for clicking through the Scripts inspector. `coreldraw_batch` runs up to 50 steps in a single call. Each step is a tool name and the arguments you would give that tool.
+
+Ask: *"Draw three 20 mm squares in a row and list the layers, in one go."*
+
+```sh
+node examples/client.mjs coreldraw_batch '{"steps":[
+  {"tool":"coreldraw_create_rectangle","arguments":{"document":"name:Stickers","x":10,"y":10,"width":20,"height":20}},
+  {"tool":"coreldraw_create_rectangle","arguments":{"document":"name:Stickers","x":40,"y":10,"width":20,"height":20}},
+  {"tool":"coreldraw_create_rectangle","arguments":{"document":"name:Stickers","x":70,"y":10,"width":20,"height":20}},
+  {"tool":"coreldraw_list_layers","arguments":{"document":"name:Stickers"}}]}'
+```
+
+The result has one entry per step with its own result or error. The batch stops at the first failing step and marks the rest `skipped`; pass `"stopOnError": false` to run every step anyway. Each editing step is still its own Undo step. Save, export, preview, Graphtec, label, status and recovery tools need their own call and are refused inside a batch.
+
+## CutContour PDFs for print-and-cut RIPs
+
+Roland VersaWorks, Summa GoSign, Mimaki RasterLink and most other print-and-cut RIPs find the cut line by a spot color name, usually **CutContour**. Two tools prepare such a file.
+
+1. **Mark the cut lines.** Ask: *"Make everything on the Cut Lines layer a CutContour line."*
+
+   ```sh
+   node examples/client.mjs coreldraw_mark_cut_contour '{"document":"name:Stickers","cutLayer":"Cut Lines"}'
+   ```
+
+   Every shape on that layer of the active page (or the shapes you list in `ids`) gets a 0.1 mm outline in a CutContour spot color, overprinting, with its fill removed. The spot color comes from a small palette the server writes to `~/Library/Application Support/coreldraw-mcp/palettes/` and opens in CorelDRAW. Each line is read back to confirm it took the spot color. Use `spotName` for another name, such as `PerfCutContour` for Roland perforated cuts, and `widthMm` for another width.
+
+2. **Export the PDF.** Ask: *"Export this page as a CutContour PDF to ~/Desktop/stickers-rip.pdf."*
+
+   ```sh
+   node examples/client.mjs coreldraw_export_cut_contour_pdf '{"document":"name:Stickers","path":"/Users/you/Desktop/stickers-rip.pdf"}'
+   ```
+
+   The PDF keeps spot colors as spot colors and preserves overprints, with the artwork in CMYK unless you pass `colorMode`. After writing, the server searches the file, including compressed parts, for the spot color and fails if it is missing. It exports the current page; pass `pageRange` for others and `bleedMm` to include bleed.
+
+Load the PDF in your RIP and check that it shows the cut path before printing a full sheet. For the Graphtec CE8000 use the Graphtec workflow instead; it cuts from its own job file.
+
+## Sticker bleed
+
+Bleed is printed color that runs past the cut line, so a small registration error does not leave a white edge. Ask: *"Add 2 mm of bleed behind the sticker and check it covers the cut line."*
+
+```sh
+node examples/client.mjs coreldraw_add_bleed '{"document":"name:Stickers","ids":[21,22],"bleedMm":2,"cutId":30}'
+```
+
+- For **vector artwork**, the tool traces the artwork's outline, grows it by `bleedMm`, fills it with the edge color and puts it behind the artwork. The edge color is the largest solid fill in the artwork; pass `color` (for example `"#1E88E5"`) to choose it.
+- For **one bitmap**, an enlarged copy of the bitmap goes behind it.
+- With `cutId`, the result reports how far the bleed reaches past that cut line on each side and warns below 0.5 mm. The check uses bounding boxes, so look at concave corners yourself.
+
+The bleed is one Undo step, named *MCP bleed*. Make the cut line first (for example with `coreldraw_create_exterior_cut`), then add bleed of at least the offset between artwork and cut plus 1 mm.
+
+## Personalize from a CSV file
+
+Export your list from a spreadsheet as CSV with a header row, for example:
+
+```csv
+Name,Team
+"Smith, Ava",Hawks
+Bo,Owls
+```
+
+Then ask: *"Personalize the name badge group from ~/Desktop/names.csv, one copy per row, 30 mm apart."*
+
+```sh
+node examples/client.mjs coreldraw_personalize_from_csv '{"document":"name:Badges","path":"/Users/you/Desktop/names.csv","sourceId":40,"fields":[{"name":"Name","shapeId":41},{"name":"Team","shapeId":42}],"offsetX":0,"offsetY":-30}'
+```
+
+Each row becomes one copy of the source group. A column fills the text field with the same name; to use other headers, map them with `columns`, such as `{"Name":"First name"}`. Commas, semicolons and tabs are detected, and quoted values may contain commas and line breaks. Save the file as UTF-8. One call places at most 100 rows. If there are more, the result gives `nextStartRow`; call again with that `startRow` and offsets that place the next copies clear of the first ones.
+
+The `personalize_from_list` prompt accepts `csv_path` instead of a pasted list.
 
 ## Graphtec cutting options
 
@@ -187,3 +272,8 @@ Clients that support progress show when a call is waiting for an earlier one, wh
 | `Print settings did not stick` | The printer driver rejected that value. Set it in the Print dialog instead. |
 | Font check says a font is missing but text looks fine | CorelDRAW is showing a substitute. Install the exact font before printing. |
 | Requests block after a crash | Quit CorelDRAW and call `coreldraw_recover_bridge` (see the README's recovery section). |
+| A font you just installed shows as missing | The font list is cached for 24 hours. Call `coreldraw_list_fonts` with `"refresh": true`. |
+| `did not create a CutContour spot color` | CorelDRAW could not open the generated palette. Check `~/Library/Application Support/coreldraw-mcp/palettes/`, then open the palette in CorelDRAW's Color Palette Manager to see the error. |
+| `has no CutContour spot color` after export | The exported page has no marked cut lines. Mark them on that page with `coreldraw_mark_cut_contour`, then export to a new path. |
+| A batch reports `skipped` steps | An earlier step failed and the batch stopped. Fix that step and send the remaining ones again, or use `"stopOnError": false`. |
+| Calls are slow | Run the server with `CORELDRAW_TIMING=1` to log how long each part of a call took. |

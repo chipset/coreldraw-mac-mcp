@@ -20,8 +20,10 @@ are not hardware-verified.** Start with a pen and scrap media before production.
    10 mm arms, 0.5 mm thickness, 20 mm artwork-to-mark-frame gap. The copied cut
    layer is nonprinting; artwork and marks print. Save the CorelDRAW document.
 5. Print **only the newly prepared current page**, at **100% / actual size**.
-   Disable fit-to-page or other scaling. Check print preview: artwork and four
-   marks must appear, while cut contours must not print.
+   `coreldraw_set_print_settings` with the `print-and-cut` preset sets this up
+   (one page, As in document, no extra marks) and warns if the page is larger
+   than the paper. Check print preview: artwork and four marks must appear,
+   while cut contours must not print.
 
 ### Cutting options
 

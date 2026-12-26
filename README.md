@@ -1,6 +1,8 @@
 # CorelDRAW MCP for macOS
 
-A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **81 tools**.
+A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **87 tools**.
+
+**New in 0.7.0:** faster CorelDRAW calls, `coreldraw_batch` for several steps in one call, a 24-hour font list cache, print placement (100% scale) checks with a page-larger-than-paper warning, applying color styles, CutContour PDFs for Roland, Summa and Mimaki RIPs, sticker bleed, personalization from a CSV file, and automatic tests on GitHub.
 
 **New in 0.6.0:** QR codes and barcodes, TIFF/JPEG/EPS/DXF export, print settings with a print-and-cut preset (it never prints), missing-font checks, object and color styles, Graphtec weeding and cut ordering, an activity log, progress updates and workflow prompts. Start with the **[production guide](docs/production-guide.md)**: it shows what to ask your assistant and the exact tool call for each feature.
 
@@ -163,7 +165,9 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 | Object labels | `coreldraw_save_object_labels`, `coreldraw_resolve_object_labels` |
 | Graphtec print-and-cut | `coreldraw_prepare_graphtec_job`, `coreldraw_preflight_graphtec_job` |
 | Barcodes | `coreldraw_create_barcode` |
-| Printing, fonts and styles | `coreldraw_get_print_settings`, `coreldraw_set_print_settings`, `coreldraw_list_fonts`, `coreldraw_document_fonts`, `coreldraw_list_styles`, `coreldraw_create_style`, `coreldraw_apply_style`, `coreldraw_create_color_style` |
+| Printing, fonts and styles | `coreldraw_get_print_settings`, `coreldraw_set_print_settings`, `coreldraw_list_fonts`, `coreldraw_document_fonts`, `coreldraw_list_styles`, `coreldraw_create_style`, `coreldraw_apply_style`, `coreldraw_create_color_style`, `coreldraw_apply_color_style` |
+| Print-and-cut RIPs and stickers | `coreldraw_mark_cut_contour`, `coreldraw_export_cut_contour_pdf`, `coreldraw_add_bleed` |
+| Several steps and data | `coreldraw_batch`, `coreldraw_personalize_from_csv` |
 
 ### Files and previews
 
@@ -181,11 +185,15 @@ The encoders are checked by decoding their output with the macOS Vision framewor
 
 ### Printing, fonts and styles
 
-The server never prints. `coreldraw_get_print_settings` reads a document's printer, copies, page range, paper, tiling and printer marks, and lists the available printers. `coreldraw_set_print_settings` changes them, reads them back and fails if a value did not stick. Its `print-and-cut` preset selects a single page, one copy, and turns off tiling, crop marks, registration marks, mirror and invert, so the Graphtec marks print where the job expects them. Scripts cannot read or set the print scale on the Mac, so choose **As in document** (100%) in the Print dialog before printing a print-and-cut page.
+The server never prints. `coreldraw_get_print_settings` reads a document's printer, copies, page range, paper, placement (As in document = 100%, or Fit to page), tiling and printer marks, lists the available printers, and checks whether the page fits on the paper. `coreldraw_set_print_settings` changes them, reads them back and fails if a value did not stick. Its `print-and-cut` preset selects a single page, one copy, As in document (100%), and turns off tiling, crop marks, registration marks, mirror and invert, so the Graphtec marks print where the job expects them. It warns when the page is larger than the paper. Still check the Print dialog shows **As in document** before printing.
 
 `coreldraw_list_fonts` lists the installed fonts. `coreldraw_document_fonts` reads the font of every character of every text object on the chosen pages, including text in groups and PowerClips, and reports fonts that are not installed. Fonts missing from CorelDRAW's own font list are checked with macOS first, because CorelDRAW leaves out some hidden system fonts such as Courier. CorelDRAW shows a substitute for a missing font, and the print will not match the design until the font is installed.
 
-`coreldraw_create_style` makes a named object style (`fill`, `outline`, `character`, `paragraph` or `frame`) or a style set from a shape, and `coreldraw_apply_style` links shapes to it and checks each link, so a later change to the style updates every linked shape. `coreldraw_create_color_style` adds a named document color, and `coreldraw_list_styles` lists all three kinds. Internal CorelDRAW styles, whose names start with `~`, are hidden and cannot be created.
+`coreldraw_create_style` makes a named object style (`fill`, `outline`, `character`, `paragraph` or `frame`) or a style set from a shape, and `coreldraw_apply_style` links shapes to it and checks each link, so a later change to the style updates every linked shape. `coreldraw_create_color_style` adds a named document color, `coreldraw_apply_color_style` fills or outlines shapes with it and reports whether each one is linked, and `coreldraw_list_styles` lists all three kinds.
+
+### Print-and-cut RIPs, bleed and CSV data
+
+`coreldraw_mark_cut_contour` gives cut lines a hairline outline in a named spot color (`CutContour` by default), overprinting, with no fill. It checks every shape before changing any. `coreldraw_export_cut_contour_pdf` writes a new PDF that keeps spot colors and overprints, then searches the file, compressed parts included, for that spot color. `coreldraw_add_bleed` puts an enlarged outline of vector artwork, or an enlarged copy of a bitmap, behind it and can check the bleed against a cut line. `coreldraw_personalize_from_csv` reads a CSV file with a header row and passes up to 100 rows per call to `coreldraw_personalize_batch`. `coreldraw_batch` runs up to 50 other tool calls in one CorelDRAW call. See the [production guide](docs/production-guide.md) for examples. Internal CorelDRAW styles, whose names start with `~`, are hidden and cannot be created.
 
 ### Gang sheets
 
@@ -260,6 +268,9 @@ Set environment variables in your MCP client's server configuration before it la
 | `CORELDRAW_DEBUG` | Set to `1` for native Accessibility diagnostics |
 | `CORELDRAW_ACTIVITY_LOG` | `~/Library/Logs/coreldraw-mcp/activity.jsonl`; set a path to move it or `off` to disable it |
 | `CORELDRAW_PROGRESS_INTERVAL_MS` | `5000`; how often a running call sends a progress update |
+| `CORELDRAW_TIMING` | Set to `1` to log how long each step of a CorelDRAW call took, on stderr |
+| `CORELDRAW_CACHE_DIR` | `~/Library/Caches/coreldraw-mcp`; where the font list cache is kept |
+| `CORELDRAW_DATA_DIR` | `~/Library/Application Support/coreldraw-mcp`; where generated spot color palettes are written |
 
 The bundle ID and scripts directory must refer to the same installed CorelDRAW version. Changing them does not establish support for that release. For example, a different release needs both set together, following its own bundle identifier and `CorelDRAW Graphics Suite <year>` folder:
 
@@ -277,6 +288,8 @@ Exports and Graphtec files are first written to a hidden `.coreldraw-export-*` o
 ## Development and verification
 
 Use `npm run native:production` with CorelDRAW open on an unlocked desktop to run the disposable production checks. The suite writes a JSON summary, call log, and generated files to a unique output directory. Supply both `--spot-palette` and `--spot-name` after `--` to verify a named spot stroke in a PDF. The PDF check is recorded as skipped when those options are omitted. The suite uses synthetic fixtures and does not contact a cutter.
+
+GitHub Actions runs `npm run check`, `npm test`, both Swift test suites and release builds on a Mac runner for every push and pull request (`.github/workflows/test.yml`). Nothing there talks to CorelDRAW or a cutter.
 
 Run the noninteractive checks from the repository root:
 
