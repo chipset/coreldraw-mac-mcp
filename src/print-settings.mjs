@@ -87,7 +87,7 @@ if(mismatched.length)throw new Error('Print settings did not stick: '+mismatched
 return {document:describeDocument(doc),before:before,printSettings:after,printed:false};`;
 
 export function buildPrintSettingsOperation(name, args) {
-  if (name === getName) return { mutates: false, label: 'Read print settings', args: { ...args, ranges: printRanges }, body: getBody };
+  if (name === getName) return { mutates: false, label: 'Read print settings', args: { ...args, ranges: printRanges }, body: getBody, timeoutSeconds: 90 };
   if (name !== setName) return null;
   const { document, preset, page, ...requested } = args;
   if (preset === undefined && page !== undefined) throw new Error('page is used only with the print-and-cut preset');
@@ -101,7 +101,7 @@ export function buildPrintSettingsOperation(name, args) {
   }
   if (!Object.keys(settings).length) throw new Error('Give a preset or at least one setting to change');
   if ((settings.printRange === 'pages') !== (settings.pageRange !== undefined)) throw new Error('pageRange is needed exactly when printRange is pages');
-  return { mutates: true, label: 'MCP print settings', args: { document, settings, ranges: printRanges }, body: setBody };
+  return { mutates: true, label: 'MCP print settings', args: { document, settings, ranges: printRanges }, body: setBody, timeoutSeconds: 90 };
 }
 
 function fail(message) { throw new Error(message); }

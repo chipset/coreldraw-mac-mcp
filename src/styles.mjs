@@ -100,10 +100,10 @@ return {document:describeDocument(doc),colorStyle:added||{name:args.name,nameRea
 
 export function buildStyleOperation(name, args) {
   switch (name) {
-    case listName: return { mutates: false, label: 'List styles', body: listBody };
-    case createName: return { mutates: true, label: 'MCP create style', body: createBody };
-    case applyName: return { mutates: true, label: 'MCP apply style', body: applyBody };
-    case colorName: return { mutates: true, label: 'MCP color style', body: colorBody };
+    case listName: return { mutates: false, label: 'List styles', body: listBody, timeoutSeconds: 90 };
+    case createName: return { mutates: true, label: 'MCP create style', body: createBody, timeoutSeconds: 90 };
+    case applyName: return { mutates: true, label: 'MCP apply style', body: applyBody, timeoutSeconds: 90 };
+    case colorName: return { mutates: true, label: 'MCP color style', body: colorBody, timeoutSeconds: 90 };
     default: return null;
   }
 }

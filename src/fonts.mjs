@@ -82,8 +82,9 @@ return {document:describeDocument(doc),pages:pageNumbers,textObjects:textObjects
   status:missing.length?'fail':incomplete.length?'unknown':'pass',incomplete:incomplete.slice(0,100),allPagesTruncated:!!args.allPages&&doc.Pages.Count>100};`;
 
 export function buildFontOperation(name, args) {
-  if (name === listName) return { mutates: false, label: 'List fonts', body: listBody };
+  // Reading every installed font took about 50 s live, past the 30 s default.
+  if (name === listName) return { mutates: false, label: 'List fonts', body: listBody, timeoutSeconds: 120 };
   if (name !== usedName) return null;
   if (args.allPages && args.pages) throw new Error('Use pages or allPages, not both');
-  return { mutates: false, label: 'Document fonts', body: usedBody };
+  return { mutates: false, label: 'Document fonts', body: usedBody, timeoutSeconds: 120 };
 }

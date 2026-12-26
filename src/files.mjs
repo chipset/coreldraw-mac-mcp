@@ -257,6 +257,6 @@ export async function buildFileOperation(name, args = {}) {
   const label = `${preview ? 'Preview' : 'Export'} ${selection ? 'selection' : 'current page'}`;
   const metadata = format === 'pdf' ? ', pdfSettingsApplied: pdfSettingsApplied, separationVerified: false'
     : selection ? ", scope: 'selection', selectionCount: selectionCount" : '';
-  return { mutates: false, label, exportPath: args.path, format, preview, imageColor: definition.raster && format !== 'png' ? args.imageColor ?? 'rgb' : undefined,
+  return { mutates: false, label, exportPath: args.path, format, preview, timeoutSeconds: 90, imageColor: definition.raster && format !== 'png' ? args.imageColor ?? 'rgb' : undefined,
     body: selectionPreflight + method + `\nreturn {exportedPath: __corelOutputPath, document: describeDocument(doc), format: '${format}'${metadata}};` };
 }

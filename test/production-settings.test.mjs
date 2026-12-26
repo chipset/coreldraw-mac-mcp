@@ -186,3 +186,11 @@ test('new production tools are registered and build full native scripts', async 
   assert.match(operation.code, /"pageRange":"1"/);
   assert.doesNotMatch(operation.code, /PrintOut/);
 });
+
+test('slow production tools ask for a longer timeout', async () => {
+  for (const [name, args, seconds] of [
+    ['coreldraw_list_fonts', {}, 120], ['coreldraw_document_fonts', {}, 120],
+    ['coreldraw_get_print_settings', {}, 90], ['coreldraw_list_styles', {}, 90],
+    ['coreldraw_create_barcode', { type: 'qr', data: 'x', x: 0, y: 0, width: 20 }, 90],
+  ]) assert.equal((await buildOperation(name, args)).timeoutSeconds, seconds, name);
+});

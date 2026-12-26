@@ -295,3 +295,17 @@ test('pinned save rejects changed object counts even with a valid file', async t
   `);
   await assert.rejects(new CorelBridge({ helper }).run('return null;', { savePath, expectedDocument: 'name:Art' }), /shape count/i);
 });
+
+test('slow operations get a longer helper timeout, capped at 120 seconds', async t => {
+  const { dir, helper } = await fixture(t, `
+    import {readFileSync} from 'node:fs';
+    import vm from 'node:vm';
+    const [,bundle,path,prefix,seconds] = process.argv.slice(2);
+    vm.runInNewContext(readFileSync(path,'utf8'), {seconds, alert(value){ console.log(value.slice(prefix.length)); }});
+  `);
+  const bridge = new CorelBridge({ helper, tempRoot: dir, timeoutSeconds: 30 });
+  assert.equal(await bridge.run('return seconds;'), '30');
+  assert.equal(await bridge.run('return seconds;', { timeoutSeconds: 90 }), '90');
+  assert.equal(await bridge.run('return seconds;', { timeoutSeconds: 500 }), '120');
+  assert.equal(await bridge.run('return seconds;', { timeoutSeconds: 5 }), '30');
+});

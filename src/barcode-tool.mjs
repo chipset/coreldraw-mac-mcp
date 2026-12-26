@@ -91,7 +91,7 @@ export function buildBarcodeOperation(toolName, args) {
     right: Math.max(...geometry.rects.map(r => r.x + r.width)), top: Math.max(...geometry.rects.map(r => r.y + r.height)),
   };
   return {
-    mutates: true, label: 'MCP barcode', body,
+    mutates: true, label: 'MCP barcode', body, timeoutSeconds: 90,
     args: {
       ...args, color: args.color ?? '#000000',
       geometry: {

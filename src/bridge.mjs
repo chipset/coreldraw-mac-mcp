@@ -213,13 +213,13 @@ export class CorelBridge {
     return next;
   }
 
-  async invoke(args, signal, execution = false) {
+  async invoke(args, signal, execution = false, timeoutSeconds = this.timeoutSeconds) {
     if (signal?.aborted) throw new Error('Request cancelled before execution');
     return new Promise((resolve, reject) => {
       execFile(this.helper, args, { encoding: 'utf8', maxBuffer: 1024 * 1024,
         // Once dispatched, cancellation cannot roll back native JavaScript. Keep
         // observing the helper so the queue stays held until its terminal result.
-        timeout: this.timeoutSeconds * 1000 + this.timeoutGraceMs, signal: execution ? undefined : signal,
+        timeout: timeoutSeconds * 1000 + this.timeoutGraceMs, signal: execution ? undefined : signal,
       }, (error, stdout, stderr) => {
         if (error?.killed || error?.name === 'AbortError') {
           reject(new Error(execution
@@ -258,7 +258,9 @@ export class CorelBridge {
     });
   }
 
-  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, imageColor, preview = false, onProgress } = {}) {
+  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, imageColor, preview = false, onProgress, timeoutSeconds } = {}) {
+    // Slow operations may ask for more time than the configured default, never past the 120 s helper limit.
+    const seconds = Math.min(120, Math.max(this.timeoutSeconds, Number.isFinite(timeoutSeconds) ? timeoutSeconds : 0));
     const report = message => { try { onProgress?.(message); } catch {} };
     if (this.pending) report('Waiting for an earlier CorelDRAW request to finish');
     return this.serial(async () => {
@@ -285,7 +287,7 @@ export class CorelBridge {
         const stagedPath = exportDir && join(exportDir, `output.${format}`);
         const script = stagedPath ? `var __corelOutputPath = ${JSON.stringify(stagedPath)};\n${code}` : code;
         await writeFile(path, wrapScript(script, prefix), { mode: 0o600 });
-        const response = await this.invoke(['run', this.bundleId, path, prefix, String(this.timeoutSeconds)], signal, true);
+        const response = await this.invoke(['run', this.bundleId, path, prefix, String(seconds)], signal, true, seconds);
         if (savePath) return await verifySave(savePath, response.result, expectedDocument, previousFile);
         if (exportPath) {
           const verified = await verifyExport(stagedPath, response.result, format, imageColor);
