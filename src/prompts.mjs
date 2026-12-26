@@ -18,12 +18,13 @@ const definitions = [
 
 1. Call coreldraw_status and stop if CorelDRAW is not ready.
 2. Call coreldraw_list_layers for ${a.document} and confirm the cut layer "${a.cut_layer || 'Sticker Kiss Cut'}" exists exactly once and holds closed curves. If it holds other shapes, stop and tell me which ones to convert.
-3. Call coreldraw_production_preflight for ${a.document} and report anything that is not a pass.
+3. Call coreldraw_production_preflight for ${a.document} and coreldraw_document_fonts for ${a.document}, and report anything that is not a pass, including missing fonts.
 4. Call coreldraw_prepare_graphtec_job with document ${a.document}, outputPath ${a.output_path}, cutLayer "${a.cut_layer || 'Sticker Kiss Cut'}"${a.sheet_width_mm ? `, sheetWidthMm ${a.sheet_width_mm}` : ''}${a.sheet_height_mm ? `, sheetHeightMm ${a.sheet_height_mm}` : ''}.
 5. Call coreldraw_preflight_graphtec_job on ${a.output_path} and report the plotted bounds and rounding.
 6. Call coreldraw_preview on the new page so I can see it.
+7. Call coreldraw_set_print_settings for ${a.document} with preset print-and-cut and page set to the pageIndex from step 4. This does not print.
 
-Do not retry a step that reports an uncertain outcome; tell me instead. Remind me to print the new page at 100% and to align the four marks on the cutter before sending from Graphtec Sender.`,
+Do not retry a step that reports an uncertain outcome; tell me instead. Remind me to print the new page myself with "As in document" (100%) scale, since scripts cannot set the scale, and to align the four marks on the cutter before sending from Graphtec Sender.`,
   },
   {
     name: 'preflight_for_print',
@@ -37,9 +38,10 @@ Do not retry a step that reports an uncertain outcome; tell me instead. Remind m
 
 1. Call coreldraw_inspect_document for ${a.document} and report page size and units.
 2. Call coreldraw_production_preflight for ${a.document}. List every fail and unknown result with the object IDs involved.
-3. Call coreldraw_list_objects for ${a.document}, then coreldraw_inspect_print_colors on the object IDs, and report RGB objects and spot colors.
-4. If there are failures, stop and ask me before exporting.
-5. Otherwise call coreldraw_export_file with format pdf, path ${a.output_path} and pdf.preset ${a.preset || 'pdfx-4'}, and report the settings that were applied.`,
+3. Call coreldraw_document_fonts for ${a.document} with allPages true and list any missing fonts with the object IDs that use them.
+4. Call coreldraw_list_objects for ${a.document}, then coreldraw_inspect_print_colors on the object IDs, and report RGB objects and spot colors.
+5. If there are failures or missing fonts, stop and ask me before exporting.
+6. Otherwise call coreldraw_export_file with format pdf, path ${a.output_path} and pdf.preset ${a.preset || 'pdfx-4'}, and report the settings that were applied.`,
   },
   {
     name: 'build_gang_sheet',

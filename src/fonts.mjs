@@ -1,0 +1,89 @@
+import { defineTool } from './tool-schema.mjs';
+import { documentProperty } from './document.mjs';
+
+const listName = 'coreldraw_list_fonts';
+const usedName = 'coreldraw_document_fonts';
+const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+
+export const fontTools = [
+  defineTool(listName, 'List the fonts CorelDRAW can use, optionally filtered by a case-insensitive name substring. Vertical "@" variants are hidden unless asked for. Paged with offset and limit.', {
+    query: { type: 'string', minLength: 1, maxLength: 200 },
+    includeVertical: { type: 'boolean' },
+    offset: integer(0, 100000), limit: integer(1, 1000),
+  }, [], { readOnly: true }),
+  defineTool(usedName, 'Report every font used by text on the chosen pages of one document, character by character so mixed-font text is covered, and flag fonts that are not installed. Recurses into groups. A missing font means CorelDRAW is showing a substitute and the print will not match the design. Text is read up to 20000 characters per object; longer text is marked incomplete.', {
+    document: documentProperty,
+    pages: { type: 'array', items: integer(1, 100000), minItems: 1, maxItems: 100, uniqueItems: true, description: 'Defaults to the active page.' },
+    allPages: { type: 'boolean' },
+  }, [], { readOnly: true }),
+];
+
+const fontInventory = `
+function installedFonts(){
+  var list=host.FontList,n=list.Count,names=[];
+  for(var i=1;i<=n;i++){var f=list.Item(i);if(typeof f!=='string'||!f)throw new Error('Font list returned an unreadable entry');names.push(f);}
+  return names;
+}`;
+
+const listBody = `${fontInventory}
+var all=installedFonts(),q=args.query?args.query.toLowerCase():null,matched=[];
+for(var i=0;i<all.length;i++){
+  var f=all[i];
+  if(!args.includeVertical&&f.charAt(0)==='@')continue;
+  if(q&&f.toLowerCase().indexOf(q)<0)continue;
+  matched.push(f);
+}
+matched.sort(function(a,b){var x=a.toLowerCase(),y=b.toLowerCase();return x<y?-1:x>y?1:0;});
+var offset=args.offset||0,limit=args.limit||200;
+return {installedCount:all.length,matchedCount:matched.length,offset:offset,fonts:matched.slice(offset,offset+limit),truncated:offset+limit<matched.length};`;
+
+const usedBody = `${fontInventory}
+var installed={},all=installedFonts();
+for(var i=0;i<all.length;i++)installed[all[i].toLowerCase()]=true;
+var pageNumbers=[];
+if(args.allPages){for(var p=1;p<=Math.min(doc.Pages.Count,100);p++)pageNumbers.push(p);}
+else if(args.pages){pageNumbers=args.pages;}
+else pageNumbers=[doc.ActivePage.Index];
+var fonts={},incomplete=[],visited=0,textObjects=0;
+function note(font,page,shape){
+  var key=String(font);
+  if(!fonts[key])fonts[key]={font:key,installed:!!installed[key.toLowerCase()],pages:{},shapeIds:[]};
+  fonts[key].pages[page]=true;
+  if(fonts[key].shapeIds.length<50&&fonts[key].shapeIds.indexOf(shape.StaticID)<0)fonts[key].shapeIds.push(shape.StaticID);
+}
+function readText(shape,page){
+  textObjects++;
+  var story=shape.Text.Story,chars=null,n=0;
+  try{chars=story.Characters;n=chars.Count;}catch(e){chars=null;}
+  if(!chars){note(story.Font,page,shape);incomplete.push({shapeId:shape.StaticID,reason:'Character fonts unavailable; only the main font was read'});return;}
+  if(n>20000){incomplete.push({shapeId:shape.StaticID,reason:'Text longer than 20000 characters; only the first 20000 were read'});n=20000;}
+  var last=null;
+  for(var c=1;c<=n;c++){var f=String(chars.Item(c).Font||'');if(f&&f!==last){note(f,page,shape);last=f;}}
+  if(n===0)note(story.Font,page,shape);
+}
+function walk(shapes,page,depth){
+  if(depth>30)throw new Error('Shape nesting exceeds safety bound');
+  for(var i=1;i<=shapes.Count;i++){
+    if(++visited>20000)throw new Error('Font scan exceeds 20000 objects');
+    var s=shapes.Item(i);
+    if(s.Type===6)readText(s,page);
+    else if(s.Type===7&&s.Shapes)walk(s.Shapes,page,depth+1);
+    try{var clip=s.PowerClip;if(clip&&clip.Shapes&&clip.Shapes.Count)walk(clip.Shapes,page,depth+1);}catch(e){}
+  }
+}
+for(var j=0;j<pageNumbers.length;j++){
+  if(pageNumbers[j]>doc.Pages.Count)throw new Error('Page '+pageNumbers[j]+' does not exist');
+  walk(doc.Pages.Item(pageNumbers[j]).Shapes,pageNumbers[j],0);
+}
+var list=[],missing=[];
+for(var key in fonts){var entry=fonts[key],pages=[];for(var pg in entry.pages)pages.push(Number(pg));entry.pages=pages;list.push(entry);if(!entry.installed)missing.push(entry.font);}
+list.sort(function(a,b){return a.font<b.font?-1:a.font>b.font?1:0;});
+return {document:describeDocument(doc),pages:pageNumbers,textObjects:textObjects,fonts:list,missing:missing,
+  status:missing.length?'fail':incomplete.length?'unknown':'pass',incomplete:incomplete.slice(0,100),allPagesTruncated:!!args.allPages&&doc.Pages.Count>100};`;
+
+export function buildFontOperation(name, args) {
+  if (name === listName) return { mutates: false, label: 'List fonts', body: listBody };
+  if (name !== usedName) return null;
+  if (args.allPages && args.pages) throw new Error('Use pages or allPages, not both');
+  return { mutates: false, label: 'Document fonts', body: usedBody };
+}

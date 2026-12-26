@@ -231,6 +231,59 @@ test('export rejects truncated files and validates PDF and SVG signatures', asyn
   }
 });
 
+function tiffBytes({ little = true, width = 40, height = 20, photometric = 2, samples = 3 } = {}) {
+  const entries = [[256, 3, width], [257, 3, height], [262, 3, photometric], [277, 3, samples]];
+  const buffer = Buffer.alloc(8 + 2 + entries.length * 12 + 4 + 16);
+  const u16 = (v, o) => little ? buffer.writeUInt16LE(v, o) : buffer.writeUInt16BE(v, o);
+  const u32 = (v, o) => little ? buffer.writeUInt32LE(v, o) : buffer.writeUInt32BE(v, o);
+  buffer.write(little ? 'II' : 'MM', 0, 'ascii');
+  u16(42, 2); u32(8, 4); u16(entries.length, 8);
+  entries.forEach(([tag, type, value], i) => { const at = 10 + i * 12; u16(tag, at); u16(type, at + 2); u32(1, at + 4); u16(value, at + 8); });
+  return buffer;
+}
+
+function jpegBytes({ width = 64, height = 32, components = 3, end = true } = {}) {
+  const app0 = Buffer.from('ffe000104a46494600010100000100010000', 'hex');
+  const sof = Buffer.alloc(10 + components * 3);
+  sof.writeUInt16BE(0xffc0, 0); sof.writeUInt16BE(8 + components * 3, 2); sof[4] = 8;
+  sof.writeUInt16BE(height, 5); sof.writeUInt16BE(width, 7); sof[9] = components;
+  return Buffer.concat([Buffer.from('ffd8', 'hex'), app0, sof, Buffer.from('ffda0008010100003f00aa', 'hex'), end ? Buffer.from('ffd9', 'hex') : Buffer.alloc(0)]);
+}
+
+test('export verifies TIFF, JPEG, EPS and DXF structure and raster color', async t => {
+  const { dir, helper } = await fixture(t, `
+    import {readFileSync,writeFileSync} from 'node:fs';
+    import vm from 'node:vm';
+    const [,bundle,path,prefix] = process.argv.slice(2);
+    vm.runInNewContext(readFileSync(path,'utf8'), {writeFileSync,Buffer,alert(value){ console.log(value.slice(prefix.length)); }});
+  `);
+  const bridge = new CorelBridge({ helper, tempRoot: dir });
+  let n = 0;
+  const write = (format, bytes, options = {}) => bridge.run(`writeFileSync(__corelOutputPath,Buffer.from('${bytes.toString('hex')}','hex'));return {exportedPath:__corelOutputPath};`,
+    { exportPath: join(dir, `out${++n}.` + (format === 'jpeg' ? 'jpg' : format === 'tiff' ? 'tif' : format)), format, ...options });
+
+  let result = await write('tiff', tiffBytes(), { imageColor: 'rgb' });
+  assert.deepEqual([result.pixelWidth, result.pixelHeight, result.imageColor], [40, 20, 'rgb']);
+  result = await write('tiff', tiffBytes({ little: false, photometric: 5, samples: 4 }), { imageColor: 'cmyk' });
+  assert.equal(result.imageColor, 'cmyk');
+  await assert.rejects(write('tiff', tiffBytes({ photometric: 2 }), { imageColor: 'cmyk' }), /color is rgb, not the requested cmyk/);
+  await assert.rejects(write('tiff', Buffer.from('49490000080000000000000000000000', 'hex')), /Export not verified: output has no TIFF signature/);
+
+  result = await write('jpeg', jpegBytes({ components: 1 }), { imageColor: 'grayscale' });
+  assert.deepEqual([result.pixelWidth, result.pixelHeight, result.imageColor], [64, 32, 'grayscale']);
+  await assert.rejects(write('jpeg', jpegBytes({ end: false })), /end-of-image/);
+  await assert.rejects(write('jpeg', Buffer.from('89504e470d0a1a0a0000', 'hex')), /no JPEG signature/);
+
+  result = await write('eps', Buffer.from('%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 72 72\nshowpage\n%%EOF\n'));
+  assert.equal(result.format, 'eps');
+  await assert.rejects(write('eps', Buffer.from('%!PS-Adobe-3.0\nshowpage\n')), /no EPS header/);
+
+  result = await write('dxf', Buffer.from('999\nCorelDRAW\n  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n'));
+  assert.equal(result.format, 'dxf');
+  await assert.rejects(write('dxf', Buffer.from('  0\nSECTION\n  2\nENTITIES\n')), /no EOF group/);
+  await assert.rejects(write('dxf', Buffer.from('hello world, not a drawing\n')), /no DXF section header/);
+});
+
 test('pinned save rejects changed object counts even with a valid file', async t => {
   const { dir, helper } = await fixture(t, 'PLACEHOLDER');
   const savePath = join(dir, 'target.cdr');

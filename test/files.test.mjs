@@ -85,6 +85,36 @@ test('exports use staging output and documented format-specific methods', async 
   assert.equal(preview.format, 'png');
 });
 
+test('TIFF, JPEG, EPS and DXF exports use the type-library filters and raster color', async t => {
+  const dir = await directory(t);
+  const cases = [
+    ['tiff', 'art.tif', 772, { imageColor: 'cmyk', dpi: 300 }, 5],
+    ['tiff', 'art2.tiff', 772, {}, 4],
+    ['jpeg', 'art.jpg', 774, { imageColor: 'grayscale' }, 2],
+    ['eps', 'art.eps', 1289, {}],
+    ['dxf', 'art.dxf', 1296, {}],
+  ];
+  for (const [format, file, filter, extra, imageType] of cases) {
+    const args = { path: join(dir, file), format, ...extra };
+    const operation = await buildFileOperation('coreldraw_export_file', args);
+    const calls = [], exportOptions = {};
+    const host = { CreateStructExportOptions: () => exportOptions, CreateStructPaletteOptions: () => ({}) };
+    const doc = { Export(...a) { calls.push(a); } };
+    execute(operation.body, { args, host, doc, __corelOutputPath: '/private/stage', describeDocument: () => ({ id: 'name:Art' }) });
+    assert.equal(calls[0][1], filter);
+    assert.equal(calls[0][2], 1);
+    assert.equal(exportOptions.ImageType, imageType);
+    assert.equal(operation.imageColor, imageType ? extra.imageColor ?? 'rgb' : undefined);
+    if (extra.dpi) assert.equal(exportOptions.ResolutionX, extra.dpi);
+  }
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { path: join(dir, 'x.png'), format: 'tiff' }), /\.tif or \.tiff/);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { path: join(dir, 'x.eps'), format: 'eps', dpi: 300 }), /PNG, TIFF and JPEG/);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { path: join(dir, 'x.png'), format: 'png', imageColor: 'cmyk' }), /PNG is always RGB/);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { path: join(dir, 'x.jpg'), format: 'jpeg', transparent: true }), /no transparency/);
+  const schema = fileTools.find(tool => tool.name === 'coreldraw_export_file').inputSchema;
+  assert.deepEqual(schema.properties.format.enum, ['png', 'tiff', 'jpeg', 'svg', 'eps', 'dxf', 'pdf']);
+});
+
 test('selection-only SVG, PNG and PNG preview dispatch the native selection range', async t => {
   const dir = await directory(t);
   for (const [name, format, nativeFilter] of [

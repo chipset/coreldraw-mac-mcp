@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, writeFile, rm, open, realpath, link } from 'node:fs/promises';
 import { assertNewOutput } from './output-path.mjs';
+
+const exportFormats = ['png', 'tiff', 'jpeg', 'pdf', 'svg', 'eps', 'dxf'];
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, isAbsolute, dirname } from 'node:path';
@@ -85,13 +87,55 @@ async function readCdrFile(path, message, requireSingleLink = false) {
   }
 }
 
-async function verifyExport(path, result, format) {
+// TIFF: read the first IFD for size and color layout. Photometric 5 is CMYK.
+async function tiffInfo(file, bytes, size) {
+  const little = bytes.toString('ascii', 0, 2) === 'II';
+  if (!little && bytes.toString('ascii', 0, 2) !== 'MM') throw new Error('output has no TIFF byte-order mark');
+  const u16 = (b, o) => little ? b.readUInt16LE(o) : b.readUInt16BE(o);
+  const u32 = (b, o) => little ? b.readUInt32LE(o) : b.readUInt32BE(o);
+  if (u16(bytes, 2) !== 42) throw new Error('output has no TIFF signature');
+  const offset = u32(bytes, 4);
+  if (offset < 8 || offset + 2 > size) throw new Error('TIFF directory is outside the file');
+  const head = Buffer.alloc(2);
+  await file.read(head, 0, 2, offset);
+  const count = u16(head, 0);
+  if (!count || count > 500 || offset + 2 + count * 12 > size) throw new Error('TIFF directory is invalid');
+  const entries = Buffer.alloc(count * 12);
+  await file.read(entries, 0, entries.length, offset + 2);
+  const tags = {};
+  for (let i = 0; i < count; i++) {
+    const at = i * 12, tag = u16(entries, at), type = u16(entries, at + 2);
+    // SHORT values sit in the first two bytes of the value field; LONG values use all four.
+    tags[tag] = type === 3 ? u16(entries, at + 8) : u32(entries, at + 8);
+  }
+  if (!tags[256] || !tags[257]) throw new Error('TIFF has no image size');
+  return { pixelWidth: tags[256], pixelHeight: tags[257], photometric: tags[262], samplesPerPixel: tags[277] ?? 1 };
+}
+
+// JPEG: walk markers to the first frame header for size and component count.
+async function jpegInfo(file, bytes, size) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error('output has no JPEG signature');
+  const marker = Buffer.alloc(9);
+  let offset = 2;
+  for (let guard = 0; guard < 10000 && offset + 4 <= size; guard++) {
+    await file.read(marker, 0, 9, offset);
+    if (marker[0] !== 0xff) throw new Error('JPEG marker structure is invalid');
+    const type = marker[1], length = marker.readUInt16BE(2);
+    if (type >= 0xc0 && type <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(type)) {
+      return { pixelHeight: marker.readUInt16BE(5), pixelWidth: marker.readUInt16BE(7), components: (await file.read(Buffer.alloc(1), 0, 1, offset + 9)).buffer[0] };
+    }
+    offset += 2 + length;
+  }
+  throw new Error('JPEG has no frame header');
+}
+
+async function verifyExport(path, result, format, imageColor) {
   if (!await samePath(result?.exportedPath, path)) throw new Error('Export not verified: native output path does not match the requested staging path');
   let file;
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const info = await file.stat();
-    if (!info.isFile() || info.size < (format === 'svg' ? 6 : 12)) throw new Error('output is missing, empty, or not a regular file');
+    if (!info.isFile() || info.size < (format === 'svg' ? 6 : format === 'jpeg' ? 4 : 12)) throw new Error('output is missing, empty, or not a regular file');
     const header = Buffer.alloc(Math.min(info.size, 65536));
     const { bytesRead } = await file.read(header, 0, header.length, 0);
     const bytes = header.subarray(0, bytesRead);
@@ -111,17 +155,39 @@ async function verifyExport(path, result, format) {
       if (!imageData || !ended) throw new Error('PNG output is incomplete: missing image data or final IEND chunk');
       return { ...result, exportedBytes: info.size, format, pixelWidth: bytes.readUInt32BE(16), pixelHeight: bytes.readUInt32BE(20) };
     }
-    if (format === 'pdf') {
-      const tail = Buffer.alloc(Math.min(info.size, 1024));
+    const tailText = async length => {
+      const tail = Buffer.alloc(Math.min(info.size, length));
       await file.read(tail, 0, tail.length, info.size - tail.length);
-      if (!/^%PDF-[12]\.\d/.test(bytes.toString('ascii', 0, 8)) || !tail.toString('ascii').includes('%%EOF')) throw new Error('output has no PDF header and end marker');
+      return tail.toString('latin1');
+    };
+    if (format === 'tiff' || format === 'jpeg') {
+      const raster = format === 'tiff' ? await tiffInfo(file, bytes, info.size) : await jpegInfo(file, bytes, info.size);
+      if (format === 'jpeg' && !(await tailText(2) === '\xff\xd9')) throw new Error('JPEG output has no end-of-image marker');
+      const channels = format === 'tiff'
+        ? { 0: 'grayscale', 1: 'grayscale', 2: 'rgb', 5: 'cmyk' }[raster.photometric]
+        : { 1: 'grayscale', 3: 'rgb', 4: 'cmyk' }[raster.components];
+      if (imageColor && channels !== imageColor) throw new Error(`${format.toUpperCase()} color is ${channels ?? 'unknown'}, not the requested ${imageColor}`);
+      return { ...result, exportedBytes: info.size, format, pixelWidth: raster.pixelWidth, pixelHeight: raster.pixelHeight, imageColor: channels };
+    }
+    if (format === 'pdf') {
+      if (!/^%PDF-[12]\.\d/.test(bytes.toString('ascii', 0, 8)) || !(await tailText(1024)).includes('%%EOF')) throw new Error('output has no PDF header and end marker');
     } else if (format === 'svg') {
       const text = bytes.toString('utf8').replace(/^\uFEFF/, '');
       const root = /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE[\s\S]*?>\s*)?<svg(?:\s|\/?>)/i;
       if (!root.test(text)) throw new Error('output has no SVG root signature');
-      const tail = Buffer.alloc(Math.min(info.size, 4096));
-      await file.read(tail, 0, tail.length, info.size - tail.length);
-      if (!/<svg\b[^>]*\/\s*>\s*$/i.test(text) && !/<\/svg\s*>\s*$/i.test(tail.toString('utf8'))) throw new Error('SVG output has no closing root element');
+      if (!/<svg\b[^>]*\/\s*>\s*$/i.test(text) && !/<\/svg\s*>\s*$/i.test(await tailText(4096))) throw new Error('SVG output has no closing root element');
+    } else if (format === 'eps') {
+      // Either DSC text EPS or a DOS EPS binary wrapper around it.
+      const binary = bytes.readUInt32BE(0) === 0xc5d0d3c6;
+      const text = bytes.toString('latin1');
+      if (!binary && !/^%!PS-Adobe-\d\.\d EPSF-\d\.\d/.test(text)) throw new Error('output has no EPS header');
+      if (!binary && !/%%BoundingBox: *-?\d/.test(text)) throw new Error('EPS output has no bounding box');
+    } else if (format === 'dxf') {
+      const text = bytes.toString('latin1');
+      const binary = text.startsWith('AutoCAD Binary DXF\r\n\x1a\0');
+      // ASCII DXF: optional 999 comments, then the first SECTION group; it ends with an EOF group.
+      if (!binary && !/^(?:\s*999\r?\n[^\n]*\n)*\s*0\r?\nSECTION\r?\n/.test(text)) throw new Error('output has no DXF section header');
+      if (!binary && !/\n\s*0\r?\nEOF\s*$/.test(await tailText(256))) throw new Error('DXF output has no EOF group');
     } else throw new Error('unsupported export format');
     return { ...result, exportedBytes: info.size, format };
   } catch (error) { throw new Error(`Export not verified: ${error.message}`); }
@@ -192,7 +258,7 @@ export class CorelBridge {
     });
   }
 
-  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, preview = false, onProgress } = {}) {
+  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, imageColor, preview = false, onProgress } = {}) {
     const report = message => { try { onProgress?.(message); } catch {} };
     if (this.pending) report('Waiting for an earlier CorelDRAW request to finish');
     return this.serial(async () => {
@@ -200,7 +266,7 @@ export class CorelBridge {
       report('Running in CorelDRAW');
       // Recheck at dispatch because another request may have saved this path while queued.
       if (savePath && exportPath) throw new Error('A request cannot save and export simultaneously');
-      if (exportPath && (!isAbsolute(exportPath) || !['png', 'pdf', 'svg'].includes(format))) throw new Error('Export requires an absolute path and supported format');
+      if (exportPath && (!isAbsolute(exportPath) || !exportFormats.includes(format))) throw new Error('Export requires an absolute path and supported format');
       let previousFile;
       if (saveInPlace) {
         if (typeof savePath !== 'string' || !isAbsolute(savePath) || !/\.cdr$/i.test(savePath) || expectedDocument !== 'path:' + savePath) {
@@ -222,7 +288,7 @@ export class CorelBridge {
         const response = await this.invoke(['run', this.bundleId, path, prefix, String(this.timeoutSeconds)], signal, true);
         if (savePath) return await verifySave(savePath, response.result, expectedDocument, previousFile);
         if (exportPath) {
-          const verified = await verifyExport(stagedPath, response.result, format);
+          const verified = await verifyExport(stagedPath, response.result, format, imageColor);
           // link is an atomic no-clobber publication on the same filesystem.
           await link(stagedPath, exportPath);
           const { exportedPath, ...result } = verified;

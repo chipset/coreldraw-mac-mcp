@@ -7,7 +7,20 @@ import { extname, isAbsolute } from 'node:path';
 const filePath = { type: 'string', minLength: 1, maxLength: 4096 };
 const dpi = { type: 'integer', minimum: 36, maximum: 1200 };
 const pixels = { type: 'integer', minimum: 1, maximum: 16384 };
-const raster = { dpi, width: pixels, height: pixels, transparent: { type: 'boolean' } };
+const raster = { dpi, width: pixels, height: pixels, transparent: { type: 'boolean' },
+  imageColor: { type: 'string', enum: ['rgb', 'cmyk', 'grayscale'], description: 'TIFF and JPEG only. Defaults to rgb.' } };
+// cdrFilter values from the CorelDRAW type library (VGCore cdrFilter enum).
+export const exportFormats = {
+  png: { filter: 802, extensions: ['png'], raster: true },
+  tiff: { filter: 772, extensions: ['tif', 'tiff'], raster: true },
+  jpeg: { filter: 774, extensions: ['jpg', 'jpeg'], raster: true },
+  svg: { filter: 1345, extensions: ['svg'] },
+  eps: { filter: 1289, extensions: ['eps'] },
+  dxf: { filter: 1296, extensions: ['dxf'] },
+  pdf: { extensions: ['pdf'] },
+};
+// cdrImageType values for raster export.
+const imageTypes = { rgb: 4, cmyk: 5, grayscale: 2 };
 const enumeration = (...values) => ({ type: 'string', enum: values });
 const pngSvgScope = enumeration('page', 'selection');
 const flag = { type: 'boolean' };
@@ -28,8 +41,8 @@ export const fileTools = [
     document: { type: 'string', minLength: 1, maxLength: 4096 }, path: filePath,
   }, ['document', 'path']),
   tool('coreldraw_import_file', 'Import a local CDR, PDF, SVG, PNG or JPEG onto the selected document active layer. Requires newly created selected shape IDs; silent native import failures return an error.', { path: filePath }, ['path']),
-  tool('coreldraw_export_file', 'Export to a new PNG, PDF or SVG path. PNG/SVG export the current page by default and accept scope selection for the active document’s nonempty selection. PDF accepts presets, page ranges, color mode, spot handling, bleed, marks and font options in pdf. PDF settings are verified by readback and restored. File signatures are checked before no-overwrite publication. PDF/X conformance and physical separations are not verified.', {
-    path: filePath, format: { type: 'string', enum: ['png', 'pdf', 'svg'] }, scope: pngSvgScope, ...raster, pdf,
+  tool('coreldraw_export_file', 'Export to a new PNG, TIFF, JPEG, PDF, SVG, EPS or DXF path. All formats except PDF export the current page by default and accept scope selection for the active document’s nonempty selection. PNG, TIFF and JPEG accept dpi and pixel size; TIFF and JPEG also take imageColor (rgb, cmyk or grayscale), and PNG and TIFF take transparent. PDF accepts presets, page ranges, color mode, spot handling, bleed, marks and font options in pdf. PDF settings are verified by readback and restored. File structure (and, for raster, pixel size and color channels) is checked before no-overwrite publication. PDF/X conformance, physical separations and DXF/EPS fidelity in other software are not verified.', {
+    path: filePath, format: { type: 'string', enum: Object.keys(exportFormats) }, scope: pngSvgScope, ...raster, pdf,
   }, ['path', 'format']),
   tool('coreldraw_preview', 'Export a PNG preview to a new absolute .png path and return it as an MCP image. The current page is used by default. Selection scope requires a nonempty selection in the active document. Parent directory must exist and native raster export support is required.', { path: filePath, scope: pngSvgScope, ...raster }, ['path']),
 ];
@@ -127,6 +140,13 @@ function pdfBody(options) {
 
 const newOutput = (path, extension) => assertNewOutput(path, { extension });
 
+function checkExportPath(path, format) {
+  const extension = typeof path === 'string' ? extname(path).slice(1).toLowerCase() : '';
+  const allowed = exportFormats[format].extensions;
+  if (!allowed.includes(extension)) throw new Error(`Output extension must be ${allowed.map(e => '.' + e).join(' or ')}`);
+  return assertNewOutput(path, { extension });
+}
+
 export async function buildFileOperation(name, args = {}) {
   if (!fileTools.some(item => item.name === name)) return null;
   if (name === 'coreldraw_save_as') {
@@ -177,12 +197,15 @@ export async function buildFileOperation(name, args = {}) {
     ` };
   }
   const format = name === 'coreldraw_preview' ? 'png' : args.format;
-  if (!['png', 'pdf', 'svg'].includes(format)) throw new Error('Export format must be png, pdf or svg');
-  if (format !== 'png' && Object.keys(raster).some(key => args[key] !== undefined)) throw new Error('Raster options are supported only for PNG export');
+  if (!Object.hasOwn(exportFormats, format)) throw new Error(`Export format must be one of ${Object.keys(exportFormats).join(', ')}`);
+  const definition = exportFormats[format];
+  if (!definition.raster && Object.keys(raster).some(key => args[key] !== undefined)) throw new Error('Raster options are supported only for PNG, TIFF and JPEG export');
+  if (format === 'png' && args.imageColor !== undefined) throw new Error('imageColor applies to TIFF and JPEG; PNG is always RGB');
+  if (format === 'jpeg' && args.transparent !== undefined) throw new Error('JPEG has no transparency');
   if (format !== 'pdf' && args.pdf !== undefined) throw new Error('PDF options are supported only for PDF export');
   if (format === 'pdf' && args.scope !== undefined) throw new Error('Use pdf.scope to set the PDF export scope');
   if (args.scope !== undefined && !pngSvgScope.enum.includes(args.scope)) throw new Error('Export scope must be page or selection');
-  await newOutput(args.path, format);
+  await checkExportPath(args.path, format);
   const selection = args.scope === 'selection';
   // SDK cdrExportRange uses 1 for the current page and 2 for the selection.
   const range = selection ? 2 : 1;
@@ -210,29 +233,30 @@ export async function buildFileOperation(name, args = {}) {
         if (!exportOptions || !paletteOptions) throw new Error('Export option structures are unavailable');
         exportOptions.Overwrite = false;
   `;
-  const method = format === 'png' ? `
+  const formatName = format.toUpperCase();
+  const method = definition.raster ? `
       try {
         ${exportOptions}
-        exportOptions.ImageType = 4;
+        exportOptions.ImageType = ${imageTypes[args.imageColor ?? 'rgb']};
         exportOptions.ResolutionX = args.dpi || 144;
         exportOptions.ResolutionY = args.dpi || 144;
         exportOptions.AntiAliasingType = 1;
         exportOptions.Transparent = args.transparent === true;
         if (args.width !== undefined) exportOptions.SizeX = args.width;
         if (args.height !== undefined) exportOptions.SizeY = args.height;
-        doc.Export(__corelOutputPath, 802, ${range}, exportOptions, paletteOptions);
-      } catch (error) { throw new Error('PNG export unsupported or failed: ' + String(error.message || error)); }
+        doc.Export(__corelOutputPath, ${definition.filter}, ${range}, exportOptions, paletteOptions);
+      } catch (error) { throw new Error('${formatName} export unsupported or failed: ' + String(error.message || error)); }
     ` : format === 'pdf' ? pdfBody(args.pdf || {}) : `
       try {
         ${exportOptions}
-        doc.Export(__corelOutputPath, 1345, ${range}, exportOptions, paletteOptions);
+        doc.Export(__corelOutputPath, ${definition.filter}, ${range}, exportOptions, paletteOptions);
       }
-      catch (error) { throw new Error('SVG export unsupported or failed: ' + String(error.message || error)); }
+      catch (error) { throw new Error('${formatName} export unsupported or failed: ' + String(error.message || error)); }
     `;
   const preview = name === 'coreldraw_preview';
   const label = `${preview ? 'Preview' : 'Export'} ${selection ? 'selection' : 'current page'}`;
   const metadata = format === 'pdf' ? ', pdfSettingsApplied: pdfSettingsApplied, separationVerified: false'
     : selection ? ", scope: 'selection', selectionCount: selectionCount" : '';
-  return { mutates: false, label, exportPath: args.path, format, preview,
+  return { mutates: false, label, exportPath: args.path, format, preview, imageColor: definition.raster && format !== 'png' ? args.imageColor ?? 'rgb' : undefined,
     body: selectionPreflight + method + `\nreturn {exportedPath: __corelOutputPath, document: describeDocument(doc), format: '${format}'${metadata}};` };
 }

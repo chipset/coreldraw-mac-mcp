@@ -149,13 +149,14 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 | Object labels | `coreldraw_save_object_labels`, `coreldraw_resolve_object_labels` |
 | Graphtec print-and-cut | `coreldraw_prepare_graphtec_job`, `coreldraw_preflight_graphtec_job` |
 | Barcodes | `coreldraw_create_barcode` |
+| Printing, fonts and styles | `coreldraw_get_print_settings`, `coreldraw_set_print_settings`, `coreldraw_list_fonts`, `coreldraw_document_fonts`, `coreldraw_list_styles`, `coreldraw_create_style`, `coreldraw_apply_style`, `coreldraw_create_color_style` |
 
 ### Files and previews
 
 - `coreldraw_save_as` saves to a **new absolute `.cdr` path** with an existing parent directory. It uses native overwrite protection and verifies the resulting association and CDR bytes.
 - `coreldraw_save_document` saves an exact `path:` CDR in place. A modified drawing must become clean and the file must show evidence of a write. `coreldraw_close_document` requires a clean drawing. Lifecycle calls still need the running Scripts inspector.
 - `coreldraw_import_file` imports nonempty regular local CDR, PDF, SVG, PNG, or JPEG files. Symbolic-link sources are refused.
-- `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG export the active page by default. Use `scope: "selection"` with a nonempty selection in the active drawing to export those objects. PDF uses the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PDF signatures establish file format only. PDF/X conformance and output plates require independent verification.
+- `coreldraw_export_file` exports **PNG, TIFF, JPEG, SVG, EPS, DXF or PDF** to a new absolute path. All formats except PDF export the active page by default. Use `scope: "selection"` with a nonempty selection in the active drawing to export those objects. PDF uses the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PNG, TIFF and JPEG take `dpi` and pixel sizes; TIFF and JPEG also take `imageColor` (`rgb`, `cmyk` or `grayscale`), and the bridge reads the file header to confirm the pixel size and color channels. EPS and DXF are checked for their header and end markers. File checks establish the file format only: PDF/X conformance, output plates and how other software reads an EPS or DXF need their own checks.
 - `coreldraw_preview` writes a new PNG and returns an MCP image plus metadata. It supports the same page and selection scopes. Inline images are limited to 16 MiB.
 
 ### Barcodes
@@ -163,6 +164,14 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 `coreldraw_create_barcode` draws a QR code, Code 128 or EAN-13 barcode as one filled native curve, with no fonts or plug-ins involved. Give the lower-left `x`/`y` and full `width` in document units, quiet zone included; linear barcodes also need `height`. QR codes use byte mode (UTF-8, up to 1,000 bytes) at error correction L, M (default), Q or H, and choose the smallest version that fits. Code 128 accepts printable ASCII and packs digit runs automatically. EAN-13 accepts 12 digits and adds the check digit, or 13 digits with a correct one. `humanReadable: true` groups the text under a linear barcode.
 
 The encoders are checked by decoding their output with the macOS Vision framework: run `npm run verify:barcodes`. Scan a printed sample at its final size before production, especially for small modules or colored bars.
+
+### Printing, fonts and styles
+
+The server never prints. `coreldraw_get_print_settings` reads a document's printer, copies, page range, paper, tiling and printer marks, and lists the available printers. `coreldraw_set_print_settings` changes them, reads them back and fails if a value did not stick. Its `print-and-cut` preset selects a single page, one copy, and turns off tiling, crop marks, registration marks, mirror and invert, so the Graphtec marks print where the job expects them. Scripts cannot read or set the print scale on the Mac, so choose **As in document** (100%) in the Print dialog before printing a print-and-cut page.
+
+`coreldraw_list_fonts` lists the installed fonts. `coreldraw_document_fonts` reads the font of every character of every text object on the chosen pages, including text in groups and PowerClips, and reports fonts that are not installed. CorelDRAW shows a substitute for a missing font, and the print will not match the design until the font is installed.
+
+`coreldraw_create_style` makes a named object style (`fill`, `outline`, `character`, `paragraph` or `frame`) or a style set from a shape, and `coreldraw_apply_style` links shapes to it and checks each link, so a later change to the style updates every linked shape. `coreldraw_create_color_style` adds a named document color, and `coreldraw_list_styles` lists all three kinds. Internal CorelDRAW styles, whose names start with `~`, are hidden and cannot be created.
 
 ### Gang sheets
 
@@ -176,7 +185,7 @@ Object duplication, deletion, conversion to curves, and text replacement accept 
 
 Object inventory returns at most 1,000 objects and reports truncation. `coreldraw_get_text` defaults to 10,000 characters and allows up to 30,000; check `length` and `truncated`. Mutation summaries shorten names and text to 64 characters. Page lists are paginated with a maximum of 100 items per call and a `nextOffset` cursor.
 
-Inspection and preflight have traversal, pagination, and byte bounds. The default scope is the active page and its groups. Opt in to `pages` or `allPages`, `includePowerClips`, `checkFonts`, and `checkDuplicateGeometry`. Font checks verify current availability and leave substitution history unknown. Duplicate checks cover exact supported line and Bézier geometry. Bitmap DPI remains unknown when the native data cannot establish the effective pixel geometry. A pass applies to the reported scope and checks.
+Inspection and preflight have traversal, pagination, and byte bounds. The default scope is the active page and its groups. Opt in to `pages` or `allPages`, `includePowerClips`, `checkFonts`, and `checkDuplicateGeometry`. Font checks verify current availability of each story's main font and leave substitution history unknown; `coreldraw_document_fonts` also covers mixed fonts within one text object. Duplicate checks cover exact supported line and Bézier geometry. Bitmap DPI remains unknown when the native data cannot establish the effective pixel geometry. A pass applies to the reported scope and checks.
 
 Dimension annotations are editable lines and text. The exterior cut tool checks for one closed path and creates a separate curve. Spot-ink tools apply and read back named native swatches. Machine settings and physical output are verified at the cutter or by the print provider.
 
