@@ -11,6 +11,7 @@ import { advancedArtworkTools, buildAdvancedArtworkOperation } from './advanced-
 import { advancedStyleTools, buildAdvancedStyleOperation } from './advanced-style.mjs';
 import { printProductionTools, buildPrintProductionOperation } from './print-production.mjs';
 import { objectLabelTools, buildObjectLabelOperation } from './object-labels.mjs';
+import { gangSheetTools, buildGangSheetOperation } from './gang-sheet.mjs';
 
 const coordinate = { type: 'number', minimum: -1000000, maximum: 1000000 };
 const dimension = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
@@ -23,7 +24,7 @@ const makeTool = (name, description, properties = {}, required = [], readOnly = 
 });
 
 export const tools = [
-  makeTool('coreldraw_status', 'Inspect installed/running CorelDRAW, Accessibility permission, and desktop session readiness. Does not launch CorelDRAW or change its UI.', {}, [], true),
+  makeTool('coreldraw_status', 'Inspect CorelDRAW, Accessibility permission, and the Scripts inspector at the moment of the check. When visible through Accessibility, reports a covering application or a modal dialog. Does not launch or activate CorelDRAW or change its UI.', {}, [], true),
   makeTool('coreldraw_recover_bridge', 'Clear a pending script recovery record after inspecting any affected drawing and quitting CorelDRAW. The native helper refuses while CorelDRAW is running. This does not replay the previous script or start CorelDRAW.'),
   makeTool('coreldraw_prepare_graphtec_job', 'Copy the source page printable artwork and a named closed-curve cut layer to a NEW page with printable Graphtec Type 2 marks and nonprinting cut paths; write a new JSON job for Graphtec Sender. Does not contact or move the cutter. Manual four-point panel alignment and matching GP-GL settings are required before sending.', {
     document:documentProperty,outputPath:{type:'string',minLength:1,maxLength:4096},cutLayer:{type:'string',minLength:1,maxLength:255},
@@ -36,6 +37,7 @@ export const tools = [
   ...documentTools,
   ...documentLifecycleTools,
   ...objectLabelTools,
+  ...gangSheetTools,
   makeTool('coreldraw_inspect_document', 'Read bounded document metadata, page size, units and object counts. An omitted selector reads the active document.', { document: documentProperty }, [], true),
   makeTool('coreldraw_create_document', 'Create a new named CorelDRAW document with a single page measured in millimeters (Corel unit enum 3). Returns its selector.', {
     name: { type: 'string', minLength: 1, maxLength: 200 }, width: dimension, height: dimension,
@@ -115,7 +117,7 @@ export async function buildOperation(name, args = {}) {
   if (labelOperation) return labelOperation;
   let operation = buildEditorOperation(name,args) || buildWorkflowOperation(name,args) || buildObjectOperation(name,args)
     || buildPageOperation(name,args) || buildInspectionOperation(name,args) || buildAdvancedArtworkOperation(name,args)
-    || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args);
+    || buildAdvancedStyleOperation(name,args) || buildPrintProductionOperation(name,args) || buildGangSheetOperation(name);
   if (!operation) operation = await buildFileOperation(name,args);
   if (!operation) throw new Error(`Tool is not implemented: ${name}`);
   return {...operation,code:documentScript(args,operation.body,{mutates:operation.mutates,label:operation.label})};

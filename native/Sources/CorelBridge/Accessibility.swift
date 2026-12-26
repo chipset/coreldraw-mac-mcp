@@ -117,6 +117,88 @@ final class CorelAccessibility {
         return hit
     }
 
+    func inspectorReadiness() -> [String: Any] {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(app, &pid) == .success else { return inspectorStatus("unavailable") }
+        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let focused = attribute(app, kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+            ?? attribute(app, kAXMainWindowAttribute).map { $0 as! AXUIElement }
+        let roots = (focused.map { [$0] } ?? []) + windows.filter { window in
+            focused.map { !CFEqual($0, window) } ?? true
+        }
+        func isModal(_ element: AXUIElement) -> Bool {
+            let role = string(element, kAXRoleAttribute)
+            return [kAXSheetRole, "AXDialog"].contains(role) ||
+                (role == kAXWindowRole && attribute(element, kAXModalAttribute) as? Bool == true)
+        }
+        if roots.prefix(16).contains(where: isModal) { return inspectorStatus("modalDialog") }
+
+        var script: AXUIElement?
+        var section: AXUIElement?
+        var modalFound = false
+        var budget = 2500
+        func scan(_ element: AXUIElement, depth: Int) {
+            guard script == nil, !modalFound, depth < 30, budget > 0, Date() < deadline else { return }
+            budget -= 1
+            let role = string(element, kAXRoleAttribute)
+            if role == kAXSheetRole || role == "AXDialog" { modalFound = true; return }
+            if role == "AXWebArea" { return }
+            if role == kAXRowRole {
+                switch label(element) {
+                case "CodexMCP": script = element; return
+                case "JavaScript": section = element
+                default: break
+                }
+            }
+            for child in children(element) {
+                scan(child, depth: depth + 1)
+                if script != nil || modalFound || Date() >= deadline { break }
+            }
+        }
+        for root in (roots.isEmpty ? [app] : roots) {
+            scan(root, depth: 0)
+            if script != nil || modalFound || Date() >= deadline { break }
+        }
+        if modalFound { return inspectorStatus("modalDialog") }
+
+        let state: String
+        if let row = script ?? section, let point = try? scriptClickPoint(row), let intendedWindow = window(of: row),
+           let hit = globalHit(at: point) {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(hit, &owner) == .success {
+                if owner != pid { return inspectorStatus("coveredByApplication", appPID: owner) }
+                if let hitWindow = window(of: hit), !CFEqual(hitWindow, intendedWindow) {
+                    return inspectorStatus("coveredByCorelWindow")
+                }
+                if let foreground = NSWorkspace.shared.frontmostApplication, foreground.processIdentifier != pid {
+                    return inspectorStatus("notFrontmost", appPID: foreground.processIdentifier)
+                }
+                if script != nil && window(of: hit) != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                    return inspectorStatus("ready")
+                }
+            }
+            state = script == nil ? "scriptRowNotVisible" : "unavailable"
+        } else if script != nil || Date() >= deadline || budget == 0 {
+            state = "unavailable"
+        } else {
+            state = section == nil ? "inspectorNotVisible" : "scriptRowNotVisible"
+        }
+        return inspectorStatus(state)
+    }
+
+    private func inspectorStatus(_ state: String, appPID: pid_t? = nil) -> [String: Any] {
+        var result: [String: Any] = ["state": state]
+        if let pid = appPID, pid > 0 {
+            var blocker: [String: Any] = ["pid": pid]
+            if let application = NSRunningApplication(processIdentifier: pid) {
+                if let name = application.localizedName { blocker["name"] = name }
+                if let bundleID = application.bundleIdentifier { blocker["bundleID"] = bundleID }
+            }
+            result["blockingApplication"] = blocker
+        }
+        return result
+    }
+
     func visibleScriptRow(_ locate: () -> AXUIElement?) throws -> AXUIElement {
         guard let item = locate(), let intendedWindow = window(of: item) else {
             throw BridgeError("Cannot identify the script row's window. Script was not run.")
@@ -130,19 +212,31 @@ final class CorelAccessibility {
             throw BridgeError("Cannot raise the Scripts window. Script was not run.")
         }
         var previousDiagnostic = ""
-        return try wait("Scripts window to be visible at the script click point") {
-            guard let current = locate(), let currentWindow = self.window(of: current),
-                  CFEqual(currentWindow, intendedWindow), let point = try? self.scriptClickPoint(current) else { return nil }
-            let hit = self.globalHit(at: point)
-            var hitPID: pid_t = 0
-            if let hit { AXUIElementGetPid(hit, &hitPID) }
-            let hitWindow = hit.flatMap { self.window(of: $0) }
-            let sameWindow = hitWindow.map { CFEqual($0, intendedWindow) } ?? false
-            let focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-            let ready = hitPID == pid && sameWindow && focused
-            let diagnostic = "Script click hit x=\(point.x) y=\(point.y) ownerPID=\(hitPID) role=\(hit.map { self.string($0, kAXRoleAttribute) } ?? "none") label=\(hit.map { self.label($0) } ?? "none") intendedWindow=\(self.label(intendedWindow)) actualWindow=\(hitWindow.map { self.label($0) } ?? "none") focused=\(focused) ready=\(ready)"
-            if diagnostic != previousDiagnostic { self.debug(diagnostic); previousDiagnostic = diagnostic }
-            return ready ? current : nil
+        var coveringApplication: String?
+        do {
+            return try wait("Scripts window to be visible at the script click point") {
+                coveringApplication = nil
+                guard let current = locate(), let currentWindow = self.window(of: current),
+                      CFEqual(currentWindow, intendedWindow), let point = try? self.scriptClickPoint(current) else { return nil }
+                let hit = self.globalHit(at: point)
+                var hitPID: pid_t = 0
+                if let hit { AXUIElementGetPid(hit, &hitPID) }
+                if hitPID > 0 && hitPID != pid {
+                    coveringApplication = NSRunningApplication(processIdentifier: hitPID)?.localizedName ?? "Process \(hitPID)"
+                }
+                let hitWindow = hit.flatMap { self.window(of: $0) }
+                let sameWindow = hitWindow.map { CFEqual($0, intendedWindow) } ?? false
+                let focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                let ready = hitPID == pid && sameWindow && focused
+                let diagnostic = "Script click hit x=\(point.x) y=\(point.y) ownerPID=\(hitPID) role=\(hit.map { self.string($0, kAXRoleAttribute) } ?? "none") label=\(hit.map { self.label($0) } ?? "none") intendedWindow=\(self.label(intendedWindow)) actualWindow=\(hitWindow.map { self.label($0) } ?? "none") focused=\(focused) ready=\(ready)"
+                if diagnostic != previousDiagnostic { self.debug(diagnostic); previousDiagnostic = diagnostic }
+                return ready ? current : nil
+            }
+        } catch {
+            if let coveringApplication {
+                throw BridgeError("\(coveringApplication) covers the CorelDRAW Scripts inspector. Script was not run.")
+            }
+            throw error
         }
     }
 

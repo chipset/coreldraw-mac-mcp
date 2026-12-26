@@ -1,6 +1,6 @@
 # CorelDRAW MCP for macOS
 
-A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **71 tools**.
+A local [Model Context Protocol](https://modelcontextprotocol.io/) server that lets an AI assistant inspect and edit CorelDRAW drawings on macOS. Create editable geometry and text, manage documents, personalize artwork, inspect production details, and save or export through **72 tools**.
 
 The server uses Node.js built-ins and a small Swift Accessibility helper to run JavaScript through CorelDRAW's Scripts inspector. Your MCP client starts it on demand over **stdio**; there is no web service to deploy or listening port to configure.
 
@@ -52,7 +52,7 @@ node examples/client.mjs coreldraw_status '{}'
 node examples/client.mjs coreldraw_list_documents '{}'
 ```
 
-`coreldraw_status` reports readiness; it does not launch CorelDRAW or change its UI. Tool execution uses the visible Scripts inspector, so avoid interacting with CorelDRAW while a request is running. Unrelated modal dialogs are left for you to resolve.
+`coreldraw_status` reports the current `scriptInspector.state` without launching or activating CorelDRAW. A detected covering application includes its name and process ID when available. `ready` means the managed script row was visible in the foreground at the moment of the check. When CorelDRAW is open, `scriptRowNotVisible` can also mean the Scripts tree is collapsed. The bridge checks the window again before it clicks. Close any unrelated modal dialog and leave CorelDRAW in front while a request runs.
 
 ### Codex
 
@@ -140,7 +140,7 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 | Geometry and layers | `coreldraw_create_rectangle`, `coreldraw_create_ellipse`, `coreldraw_create_text`, `coreldraw_create_path`, `coreldraw_create_polygon`, `coreldraw_list_layers`, `coreldraw_create_layer` |
 | Styling and layout | `coreldraw_list_objects`, `coreldraw_select_objects`, `coreldraw_style_objects`, `coreldraw_style_text`, `coreldraw_transform_objects`, `coreldraw_arrange_objects`, `coreldraw_group_objects`, `coreldraw_order_objects`, `coreldraw_combine_shapes`, `coreldraw_contour` |
 | Files and previews | `coreldraw_save_as`, `coreldraw_import_file`, `coreldraw_export_file`, `coreldraw_preview` |
-| Reusable workflows | `coreldraw_set_units`, `coreldraw_add_dimension`, `coreldraw_set_cut_line`, `coreldraw_create_scene`, `coreldraw_personalize_batch`, `coreldraw_scene_batch` |
+| Reusable workflows | `coreldraw_set_units`, `coreldraw_add_dimension`, `coreldraw_set_cut_line`, `coreldraw_create_scene`, `coreldraw_personalize_batch`, `coreldraw_scene_batch`, `coreldraw_create_gang_sheet` |
 | Pages and layer control | `coreldraw_list_pages`, `coreldraw_add_pages`, `coreldraw_activate_page`, `coreldraw_set_page_size`, `coreldraw_rename_page`, `coreldraw_activate_layer`, `coreldraw_set_layer_properties` |
 | Object and text operations | `coreldraw_duplicate_objects`, `coreldraw_delete_objects`, `coreldraw_convert_to_curves`, `coreldraw_get_text`, `coreldraw_set_text` |
 | Artwork editing and cutting | `coreldraw_trace_bitmap`, `coreldraw_edit_curve_nodes`, `coreldraw_join_curve_nodes`, `coreldraw_simplify_curve`, `coreldraw_create_exterior_cut` |
@@ -154,8 +154,12 @@ All names below are the complete MCP tool names. Read-only MCP resources `coreld
 - `coreldraw_save_as` saves to a **new absolute `.cdr` path** with an existing parent directory. It uses native overwrite protection and verifies the resulting association and CDR bytes.
 - `coreldraw_save_document` saves an exact `path:` CDR in place. A modified drawing must become clean and the file must show evidence of a write. `coreldraw_close_document` requires a clean drawing. Lifecycle calls still need the running Scripts inspector.
 - `coreldraw_import_file` imports nonempty regular local CDR, PDF, SVG, PNG, or JPEG files. Symbolic-link sources are refused.
-- `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG use the active page. PDF can use the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PDF signatures establish file format only. PDF/X conformance and output plates require independent verification.
-- `coreldraw_preview` writes a new PNG and returns an MCP image plus metadata. Inline images are limited to 16 MiB.
+- `coreldraw_export_file` exports **PNG, SVG, or PDF** to a new absolute path. PNG/SVG export the active page by default. Use `scope: "selection"` with a nonempty selection in the active drawing to export those objects. PDF uses the saved settings or the `pdf` options for compatibility, page scope, spot handling, marks, bleed, and text output. The bridge verifies these settings through the native API, then restores the original settings. PDF signatures establish file format only. PDF/X conformance and output plates require independent verification.
+- `coreldraw_preview` writes a new PNG and returns an MCP image plus metadata. It supports the same page and selection scopes. Inline images are limited to 16 MiB.
+
+### Gang sheets
+
+Use `coreldraw_create_gang_sheet` with an explicit `document`, sheet dimensions in millimeters, and `items` such as `[{"ids":[11,12],"quantity":4},{"ids":[13],"quantity":2}]`. Each set of top-level object IDs makes one patch. Include the distinct cut contour in the same set as its printable artwork. The tool fits copies onto a new page at original size and preserves source layer flags. It uses height-sorted shelf packing with no rotation. The report identifies whether native outline bounds were available. Allow clearance for artwork effects when the report uses geometry bounds.
 
 Save As, export, and preview **require new destinations**. Exports stage and check format bytes before publishing. Confirm the visual result separately when artwork fidelity matters.
 
@@ -177,7 +181,7 @@ On the tested Mac release, native shape-name writes are silently ignored and cus
 
 Scenes return `groupId`, `namedShapes`, and `textFields`. Pass the returned `textFields` as `personalize_batch.fields` to identify text explicitly. StaticIDs can change after reopening; inspect the drawing and rebuild the manifest before reusing it. See [editor examples](docs/editor-expansion.md) for paths, styles, templates, JSON scenes, and personalization.
 
-After saving a clean CDR, pass the scene's `namedShapes` as `labels` to `coreldraw_save_object_labels`. Include `groupId` if the labels belong to a personalization group. After reopening, `coreldraw_resolve_object_labels` can refresh the IDs for the same unchanged CDR and recorded page. Activate the returned page before using those IDs. Create a fresh manifest after changing the drawing.
+After saving a clean CDR, pass the scene's `namedShapes` as `labels` to `coreldraw_save_object_labels`. Include `groupId` if the labels belong to a personalization group. After reopening, `coreldraw_resolve_object_labels` can refresh the IDs for the same unchanged CDR and recorded page. New manifests compare physical geometry across supported display units. Version 1 manifests require the original units. Activate the returned page before using the resolved IDs. Create a fresh manifest after changing the drawing.
 
 ## Execution, errors, and recovery
 
@@ -216,6 +220,8 @@ Set environment variables in your MCP client's server configuration before it la
 The bundle ID and scripts directory must refer to the same installed CorelDRAW version. Changing them does not establish support for that release.
 
 ## Development and verification
+
+Use `npm run native:production` with CorelDRAW open on an unlocked desktop to run the disposable production checks. The suite writes a JSON summary, call log, and generated files to a unique output directory. Supply both `--spot-palette` and `--spot-name` after `--` to verify a named spot stroke in a PDF. The PDF check is recorded as skipped when those options are omitted. The suite uses synthetic fixtures and does not contact a cutter.
 
 Run the noninteractive checks from the repository root:
 

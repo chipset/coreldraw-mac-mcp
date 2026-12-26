@@ -27,9 +27,11 @@ available; it is not a headless rendering service.
 | `src/inspection.mjs` | Bounded search, curve metadata and pass/fail/unknown checks |
 | `src/print-production.mjs` | Named spot palette, fill and outline inspection and styling |
 | `src/files.mjs` | Import/export/save builders and destination preflight |
+| `src/gang-sheet.mjs` | Bounded patch placement and copy verification on a separate page |
 | `src/workflows.mjs` | Editable scenes, personalization, dimensions and cut-line styling |
 | `src/bridge.mjs` | Serialized execution, private request files and output verification/publication |
 | `native/Sources/CorelBridge/` | Accessibility, cross-process locking, correlated responses and recovery state |
+| `examples/accept-production.mjs` | Native disposable production fixtures and a reproducible evidence log |
 
 ## Execution boundaries
 
@@ -46,6 +48,9 @@ operations are never retried automatically.
 
 The helper raises the Scripts window and checks the actual input target before
 activation. It refuses unrelated modal dialogs and unmanaged script-name collisions.
+A status probe uses the same current click point and reports a covering application
+when macOS can identify the window at that point. It reads Accessibility state
+without bringing windows forward or generating events.
 A durable in-flight record blocks later scripts after a crash or missing terminal
 alert until explicit recovery. Recovery refuses while CorelDRAW is running. Native
 response envelopes are limited to 256 KiB of UTF-8 JSON.

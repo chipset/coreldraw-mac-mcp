@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { copyFile, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -60,6 +61,48 @@ test('unchanged saved CDR resolves fresh IDs for grouped labels after reopening 
   assert.equal(reopened.groupId, 120);
   assert.deepEqual(reopened.namedShapes, [{ name: 'Title', shapeId: 121 }, { name: 'Box', shapeId: 122 }]);
   assert.deepEqual(reopened.textFields, [{ name: 'Title', shapeId: 121 }]);
+});
+
+test('unchanged CDR resolves labels after a reopen changes display units from mm to inches', async t => {
+  const f = await fixture(t);
+  const label = { LeftX: 55, BottomY: 25.25, SizeWidth: 13.2121, SizeHeight: 5.1111 };
+  const shapeIn = (id, units) => shape(id, 0, Object.fromEntries(Object.entries(label).map(([key, value]) => [key, value / units])));
+  f.setup([[shapeIn(1, 1)]]);
+  await f.save({ labels: [{ name: 'Patch', shapeId: 1 }] });
+  const manifest = JSON.parse(await readFile(f.manifestPath, 'utf8'));
+
+  f.doc.Unit = 1;
+  const reopened = shapeIn(31, 25.4);
+  f.setup([[reopened]]);
+  assert.deepEqual((await f.resolve()).namedShapes, [{ name: 'Patch', shapeId: 31 }]);
+  assert.equal(manifest.version, 2);
+  assert.deepEqual(manifest.page, { index: 1, name: 'Page 1' });
+  assert.equal(f.doc.Unit, 1);
+  f.doc.ActivePage.Name = 'Renamed';
+  await assert.rejects(f.resolve(), /page metadata changed/);
+  f.doc.ActivePage.Name = 'Page 1';
+  reopened.LeftX += 0.0001 / 25.4;
+  await assert.rejects(f.resolve(), /address no longer matches/);
+  f.doc.Unit = 999;
+  await assert.rejects(f.resolve(), /unsupported.*unit/i);
+});
+
+test('version 1 resolves unchanged same-unit manifests and refuses a different unit', async t => {
+  const f = await fixture(t);
+  const contents = await readFile(f.cdr);
+  const descriptor = [1, 2, 0, 5, 5, 'Artwork', '', 0];
+  const fingerprint = createHash('sha256').update(JSON.stringify([descriptor, []])).digest('hex');
+  const write = {
+    format: 'coreldraw-object-labels', version: 1, document: 'path:' + f.cdr,
+    sha256: createHash('sha256').update(contents).digest('hex'),
+    page: { index: 1, name: 'Page 1', unit: 3 }, group: null,
+    labels: [{ name: 'Legacy', address: { path: [1], fingerprint } }],
+  };
+  await writeFile(f.manifestPath, JSON.stringify(write));
+  f.setup([[shape(22, 2)]]);
+  assert.deepEqual((await f.resolve()).namedShapes, [{ name: 'Legacy', shapeId: 22 }]);
+  f.doc.Unit = 1;
+  await assert.rejects(f.resolve(), /page metadata changed/);
 });
 
 test('capture refuses ambiguously identical objects, duplicate labels, and labels outside the group', async t => {

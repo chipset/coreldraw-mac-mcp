@@ -85,6 +85,70 @@ test('exports use staging output and documented format-specific methods', async 
   assert.equal(preview.format, 'png');
 });
 
+test('selection-only SVG, PNG and PNG preview dispatch the native selection range', async t => {
+  const dir = await directory(t);
+  for (const [name, format, nativeFilter] of [
+    ['coreldraw_export_file', 'svg', 1345],
+    ['coreldraw_export_file', 'png', 802],
+    ['coreldraw_preview', 'png', 802],
+  ]) {
+    const args = { document: 'path:/private/Art.cdr', path: join(dir, name + '.' + format), scope: 'selection',
+      ...(name === 'coreldraw_export_file' ? { format } : {}),
+      ...(format === 'png' ? { dpi: 300, transparent: true } : {}) };
+    const schema = fileTools.find(tool => tool.name === name).inputSchema;
+    assert.deepEqual(schema.properties.scope.enum, ['page', 'selection']);
+    const op = await buildFileOperation(name, args);
+    const selection = { Shapes: { Count: 2 } };
+    const calls = [];
+    const doc = { Name: 'Art', FullFileName: '/private/Art.cdr', Selection: () => selection,
+      Export(...parts) { calls.push(parts); } };
+    const host = { ActiveDocument: { Name: doc.Name, FullFileName: doc.FullFileName },
+      CreateStructExportOptions: () => ({}), CreateStructPaletteOptions: () => ({}) };
+    const result = execute(op.body, { args, doc, host, __corelOutputPath: '/private/stage.' + format,
+      describeDocument: () => ({ id: args.document }) });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, 3), ['/private/stage.' + format, nativeFilter, 2]);
+    assert.equal(calls[0][3].Overwrite, false);
+    if (format === 'png') {
+      assert.equal(calls[0][3].ResolutionX, 300);
+      assert.equal(calls[0][3].Transparent, true);
+    }
+    assert.equal(result.scope, 'selection');
+    assert.equal(result.selectionCount, 2);
+    assert.equal(selection.Shapes.Count, 2);
+    assert.equal(op.preview, name === 'coreldraw_preview');
+    assert.equal(op.mutates, false);
+  }
+});
+
+test('explicit page scope uses the same export range with an empty selection', async t => {
+  const dir = await directory(t);
+  const args = { path: join(dir, 'art.svg'), format: 'svg', scope: 'page' };
+  const op = await buildFileOperation('coreldraw_export_file', args);
+  const doc = { Selection() { assert.fail('Page export must not require a selection'); },
+    Export(_path, _format, range) { assert.equal(range, 1); } };
+  const host = { CreateStructExportOptions: () => ({}), CreateStructPaletteOptions: () => ({}) };
+  const result = execute(op.body, { args, doc, host, __corelOutputPath: '/private/stage.svg', describeDocument: () => ({}) });
+  assert.equal(result.format, 'svg');
+});
+
+test('selection export fails before native export if the target is inactive or the selection is empty', async t => {
+  const dir = await directory(t);
+  const args = { path: join(dir, 'art.png'), format: 'png', scope: 'selection' };
+  const op = await buildFileOperation('coreldraw_export_file', args);
+  const doc = { Name: 'Art', FullFileName: '/private/Art.cdr', Selection: () => ({ Shapes: { Count: 0 } }),
+    Export() { assert.fail('An unverified selection must not be exported'); } };
+  const host = { ActiveDocument: { Name: 'Art', FullFileName: '/different/Art.cdr' } };
+  const context = { args, doc, host, __corelOutputPath: '/private/stage.png' };
+  assert.throws(() => execute(op.body, context), /active document/i);
+  host.ActiveDocument = doc;
+  assert.throws(() => execute(op.body, context), /no selected objects/i);
+  doc.Selection = () => null;
+  assert.throws(() => execute(op.body, context), /selection.*unavailable/i);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { ...args, scope: 'all' }), /scope/i);
+  await assert.rejects(buildFileOperation('coreldraw_export_file', { ...args, format: 'pdf', path: join(dir, 'art.pdf') }), /pdf.scope/i);
+});
+
 test('PDF print preset applies verified settings and restores coupled Corel settings after publishing', async t => {
   const dir = await directory(t);
   const args = {

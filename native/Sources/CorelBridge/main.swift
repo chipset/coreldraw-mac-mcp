@@ -23,10 +23,24 @@ let recovery = RecoveryState(url: cacheURL.appendingPathComponent("in-flight.jso
 
 if args[1] == "status" {
     let version: String = installedURL.flatMap { Bundle(url: $0)?.infoDictionary?["CFBundleShortVersionString"] as? String } ?? "unknown"
+    let inspector: [String: Any]
+    if recovery.required {
+        inspector = ["state": "recoveryRequired"]
+    } else if running == nil {
+        inspector = ["state": "appNotRunning"]
+    } else if locked {
+        inspector = ["state": "screenLocked"]
+    } else if !trusted || !eventPostingAllowed {
+        inspector = ["state": "permissionRequired"]
+    } else if let process = running {
+        inspector = CorelAccessibility(pid: process.processIdentifier, timeout: 2).inspectorReadiness()
+    } else {
+        inspector = ["state": "unavailable"]
+    }
     output(["ok": true, "installed": installedURL != nil, "running": running != nil,
             "accessibilityTrusted": trusted, "eventPostingAllowed": eventPostingAllowed, "screenLocked": locked, "bundleID": bundleID,
             "version": version, "path": installedURL?.path ?? "", "pid": running?.processIdentifier ?? 0,
-            "recoveryRequired": recovery.required])
+            "recoveryRequired": recovery.required, "scriptInspector": inspector])
 }
 
 if args[1] == "diagnose", let process = running {

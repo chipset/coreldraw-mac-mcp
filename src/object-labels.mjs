@@ -6,8 +6,9 @@ import { documentProperty, documentScript } from './document.mjs';
 
 const maxLabels = 200;
 const maxManifestBytes = 512 * 1024;
-const version = 1;
+const version = 2;
 const format = 'coreldraw-object-labels';
+const millimetersPerUnit = { 1: 25.4, 3: 1, 4: 10, 14: 25.4 / 72 };
 const id = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const name = { type: 'string', minLength: 1, maxLength: 255 };
 const common = {
@@ -172,16 +173,29 @@ function validateLabels(labels) {
   }
 }
 
-function inspectSnapshot(snapshot) {
+function inspectSnapshot(snapshot, manifestVersion) {
   if (!isId(snapshot?.page?.index) || typeof snapshot.page.name !== 'string' || !Number.isFinite(snapshot.page.unit) ||
       !Array.isArray(snapshot.records) || snapshot.records.length > 1000) throw new Error('Invalid native object-label snapshot');
+  const usesPhysicalGeometry = manifestVersion === version;
+  const scale = millimetersPerUnit[snapshot.page.unit];
+  if (usesPhysicalGeometry && !scale) throw new Error('Unsupported document unit for object labels');
+  const page = usesPhysicalGeometry ? { index: snapshot.page.index, name: snapshot.page.name } : snapshot.page;
   const byId = new Map();
   const byPath = new Map();
   const roots = [];
   const nodes = snapshot.records.map(([id, parentIndex, ordinal, descriptor], index) => {
     if (!isId(id) || byId.has(id) || !Number.isInteger(parentIndex) || parentIndex < -1 || parentIndex >= index ||
-        !isId(ordinal) || !Array.isArray(descriptor) || !Number.isInteger(descriptor[0])) throw new Error('Invalid native object-label record');
-    const node = { id, parentIndex, ordinal, descriptor, children: [] };
+        !isId(ordinal) || !Array.isArray(descriptor) || descriptor.length < 8 || !Number.isInteger(descriptor[0])) throw new Error('Invalid native object-label record');
+    const normalized = descriptor.slice();
+    if (usesPhysicalGeometry) {
+      // Use 0.00001 mm increments so display-unit conversions do not change a fingerprint.
+      for (let axis = 1; axis <= 4; axis++) {
+        const ticks = Math.round(descriptor[axis] * scale * 100_000);
+        if (!Number.isFinite(descriptor[axis]) || !Number.isSafeInteger(ticks)) throw new Error('Invalid physical object-label bounds');
+        normalized[axis] = ticks;
+      }
+    }
+    const node = { id, parentIndex, ordinal, descriptor: normalized, children: [] };
     byId.set(id, node);
     return node;
   });
@@ -195,7 +209,7 @@ function inspectSnapshot(snapshot) {
     byPath.set(node.path.join('.'), node);
   }
   for (const node of nodes.toReversed()) node.fingerprint = fingerprint([node.descriptor, node.children.map(child => child.fingerprint)]);
-  return { nodes, roots, byId, byPath };
+  return { page, nodes, roots, byId, byPath };
 }
 
 function assertUnique(node, index) {
@@ -245,7 +259,7 @@ export async function runObjectLabelOperation(bridge, args, { signal } = {}) {
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
-  } else if (manifest.format !== format || manifest.version !== version || manifest.document !== args.document ||
+  } else if (manifest.format !== format || ![1, version].includes(manifest.version) || manifest.document !== args.document ||
       !isDigest(manifest.sha256) || !isId(manifest.page?.index)) {
     throw new Error('Object-label manifest does not belong to the exact requested CDR');
   }
@@ -255,8 +269,8 @@ export async function runObjectLabelOperation(bridge, args, { signal } = {}) {
   const pageIndex = saving ? args.pageIndex : manifest.page.index;
   const script = documentScript({ document: args.document, pageIndex }, snapshotBody);
   const snapshot = await bridge.run(script, { signal });
-  const index = inspectSnapshot(snapshot);
-  if (manifest && fingerprint(snapshot.page) !== fingerprint(manifest.page)) throw new Error('Object-label page metadata changed');
+  const index = inspectSnapshot(snapshot, manifest?.version ?? version);
+  if (manifest && fingerprint(index.page) !== fingerprint(manifest.page)) throw new Error('Object-label page metadata changed');
   if (pageIndex !== undefined && snapshot.page.index !== pageIndex) throw new Error('Native object-label page did not match the requested page');
   if (stamp(await lstat(documentPath, { bigint: true })) !== witness.identity) throw new Error('Saved CDR changed during label verification');
 
@@ -277,7 +291,7 @@ export async function runObjectLabelOperation(bridge, args, { signal } = {}) {
   });
   if (new Set(entries.map(entry => entry.node.id)).size !== entries.length) throw new Error('Labels resolved to duplicate native objects');
   if (saving) await publishManifest(manifestPath, {
-    format, version, document: args.document, sha256: witness.sha256, page: snapshot.page,
+    format, version, document: args.document, sha256: witness.sha256, page: index.page,
     group: group ? addressFor(group) : null,
     labels: entries.map(({ name, node }) => ({ name, address: addressFor(node) })),
   }, signal);

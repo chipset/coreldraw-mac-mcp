@@ -73,6 +73,19 @@ test('MCP serves migration reference and the actual tool schemas without native 
   assert.equal((await c.send('resources/read',{uri:'coreldraw://missing'})).error.code,-32602);
 });
 
+test('MCP status forwards inspector readiness without activating a script', async t => {
+  const c = await client(t, `
+    if (process.argv[2] !== 'status') throw new Error('Unexpected native command');
+    console.log(JSON.stringify({ok:true,running:true,scriptInspector:{state:'coveredByApplication',
+      blockingApplication:{pid:123,name:'Safari',bundleID:'com.apple.Safari'}}}));`);
+  await c.send('initialize');
+  const response = await c.send('tools/call', { name: 'coreldraw_status' });
+  assert.equal(response.result.isError, false);
+  assert.deepEqual(JSON.parse(response.result.content[0].text).scriptInspector, {
+    state: 'coveredByApplication', blockingApplication: { pid: 123, name: 'Safari', bundleID: 'com.apple.Safari' },
+  });
+});
+
 test('MCP bridge recovery delegates to the helper without dispatching a CorelDRAW script', async t => {
   const c = await client(t, `
     if (process.argv[2] !== 'recover') throw new Error('Unexpected native command');
