@@ -145,6 +145,7 @@ do {
     let ui = CorelAccessibility(pid: process.processIdentifier, timeout: timeout)
     do { result = try ui.run(path: managedURL.path, prefix: args[4], beforeActivation: { try recovery.begin(prefix: args[4], bundleID: bundleID, pid: process.processIdentifier, managedPath: managedURL.path) }) }
     catch { result = ["ok": false, "error": error.localizedDescription] }
+    result["timings"] = ui.timings
     // Ordinary completion leaves an inert script instead of the last drawing mutation.
     // A cleanup failure must not replace the script outcome, which has already happened.
     do {

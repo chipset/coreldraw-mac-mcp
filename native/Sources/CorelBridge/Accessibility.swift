@@ -7,11 +7,33 @@ final class CorelAccessibility {
     let deadline: Date
     var runWasPressed = false
     var responseReceived = false
+    let started = Date()
+    // Elapsed milliseconds at each bridge phase, returned with the result for profiling.
+    var timings: [[String: Any]] = []
 
     init(pid: pid_t, timeout: Double) {
         app = AXUIElementCreateApplication(pid)
         deadline = Date().addingTimeInterval(timeout)
         AXUIElementSetMessagingTimeout(app, 2)
+    }
+
+    func mark(_ phase: String) {
+        timings.append(["phase": phase, "ms": Int(Date().timeIntervalSince(started) * 1000)])
+    }
+
+    // One Accessibility round trip for several attributes. Each AX call is an IPC
+    // message to CorelDRAW, so batching is the main cost saving in tree walks.
+    func values(_ element: AXUIElement, _ names: [String]) -> [CFTypeRef?] {
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &result) == .success,
+              let array = result as? [CFTypeRef], array.count == names.count else {
+            return names.map { attribute(element, $0) }
+        }
+        // Missing attributes come back as AXValue errors; treat them as absent.
+        return array.map { value in
+            if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError { return nil }
+            return value
+        }
     }
 
     func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -29,10 +51,22 @@ final class CorelAccessibility {
     }
 
     func walk(_ root: AXUIElement, depth: Int = 0, budget: inout Int) -> [AXUIElement] {
-        guard depth < 30, budget > 0, Date() < deadline else { return [] }
+        var found: [AXUIElement] = []
+        _ = visit(root, depth: depth, budget: &budget) { found.append($0); return false }
+        return found
+    }
+
+    // Depth-first walk that stops as soon as visitor returns true.
+    func visit(_ root: AXUIElement, depth: Int = 0, budget: inout Int, _ visitor: (AXUIElement) -> Bool) -> AXUIElement? {
+        guard depth < 30, budget > 0, Date() < deadline else { return nil }
         budget -= 1
-        if string(root, kAXRoleAttribute) == "AXWebArea" { return [root] }
-        return [root] + children(root).flatMap { walk($0, depth: depth + 1, budget: &budget) }
+        if visitor(root) { return root }
+        let fetched = values(root, [kAXRoleAttribute, kAXChildrenAttribute])
+        if fetched[0] as? String == "AXWebArea" { return nil }
+        for child in fetched[1] as? [AXUIElement] ?? [] {
+            if let hit = visit(child, depth: depth + 1, budget: &budget, visitor) { return hit }
+        }
+        return nil
     }
 
     func elements(_ root: AXUIElement? = nil) -> [AXUIElement] {
@@ -40,18 +74,30 @@ final class CorelAccessibility {
         return walk(root ?? app, budget: &budget)
     }
 
+    func first(in root: AXUIElement? = nil, skippingRoot: Bool = false, where predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+        var budget = 4000
+        let start = root ?? app
+        return visit(start, budget: &budget) { element in
+            if skippingRoot && CFEqual(element, start) { return false }
+            return predicate(element)
+        }
+    }
+
     func label(_ element: AXUIElement) -> String {
-        let own = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute]
-            .map { string(element, $0) }.filter { !$0.isEmpty }.joined(separator: " | ")
+        let fetched = values(element, [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute, kAXRoleAttribute])
+        let own = fetched.prefix(4).compactMap { $0 as? String }.filter { !$0.isEmpty }.joined(separator: " | ")
         if !own.isEmpty { return own }
-        if [kAXRowRole, kAXCellRole].contains(string(element, kAXRoleAttribute)) {
-            return elements(element).dropFirst().filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }
-                .map { string($0, kAXValueAttribute) }.filter { !$0.isEmpty }.joined(separator: " | ")
+        if let role = fetched[4] as? String, [kAXRowRole, kAXCellRole].contains(role) {
+            return elements(element).dropFirst().compactMap { child -> String? in
+                let pair = values(child, [kAXRoleAttribute, kAXValueAttribute])
+                guard pair[0] as? String == kAXStaticTextRole, let text = pair[1] as? String, !text.isEmpty else { return nil }
+                return text
+            }.joined(separator: " | ")
         }
         return ""
     }
 
-    func find(_ predicate: (AXUIElement) -> Bool) -> AXUIElement? { elements().first(where: predicate) }
+    func find(_ predicate: (AXUIElement) -> Bool) -> AXUIElement? { first(where: predicate) }
 
     func wait(_ description: String, _ predicate: () -> AXUIElement?) throws -> AXUIElement {
         while Date() < deadline {
@@ -269,8 +315,8 @@ final class CorelAccessibility {
         guard (attribute(section, kAXDisclosingAttribute) as? Bool) == true else { return nil }
         // Outline rows need not be AXChildren of the row that discloses them.
         if let disclosed = attribute(section, kAXDisclosedRowsAttribute) as? [AXUIElement],
-           let row = disclosed.flatMap({ elements($0) }).first(where: matches) { return row }
-        if let row = elements(section).dropFirst().first(where: matches) { return row }
+           let row = disclosed.lazy.compactMap({ self.first(in: $0, where: matches) }).first { return row }
+        if let row = first(in: section, skippingRoot: true, where: matches) { return row }
         // Some custom outlines expose hierarchy only through ordered rows and levels.
         var ancestor = attribute(section, kAXParentAttribute).map { $0 as! AXUIElement }
         for _ in 0..<10 {
@@ -323,12 +369,24 @@ final class CorelAccessibility {
         }
     }
 
+    func isModalWindow(_ element: AXUIElement) -> Bool {
+        let fetched = values(element, [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute])
+        let role = fetched[0] as? String ?? "", subrole = fetched[1] as? String ?? ""
+        return [kAXSheetRole, "AXDialog"].contains(role) || ["AXDialog", "AXSystemDialog"].contains(subrole) || (fetched[2] as? Bool) == true
+    }
+
+    // Dialogs are top-level windows, and sheets hang directly off their window, so a
+    // whole-tree search is unnecessary. That search grew with the drawing and cost seconds.
     func modal() -> AXUIElement? {
-        find { [kAXSheetRole, "AXDialog"].contains(string($0, kAXRoleAttribute)) || (attribute($0, kAXModalAttribute) as? Bool) == true }
+        for window in attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? [] {
+            if isModalWindow(window) { return window }
+            if let sheet = children(window).first(where: { string($0, kAXRoleAttribute) == kAXSheetRole }) { return sheet }
+        }
+        return nil
     }
 
     func button(_ name: String, in root: AXUIElement? = nil) -> AXUIElement? {
-        elements(root).first {
+        first(in: root) {
             string($0, kAXRoleAttribute) == kAXButtonRole &&
             [string($0, kAXTitleAttribute), string($0, kAXDescriptionAttribute), string($0, kAXHelpAttribute)]
                 .contains(where: { $0 == name || $0 == name + "..." || $0 == name + "…" })
@@ -390,15 +448,21 @@ final class CorelAccessibility {
 
     func run(path: String, prefix: String, beforeActivation: () throws -> Void = {}) throws -> [String: Any] {
         guard modal() == nil else { throw BridgeError("CorelDRAW has an unrelated modal dialog. Close it before running a script.") }
+        mark("modalCheck")
         try showScripts()
+        mark("showScripts")
         // CorelDRAW 2021 exposes script rows but not its custom Load/Run toolbar buttons.
         // Refreshing User Scripts discovers the managed script and re-reads its contents.
         let javascript = try expandRow(named: "JavaScript")
+        mark("expandJavaScript")
         let userScripts = try expandRow(named: "User Scripts", in: javascript, refresh: true)
+        mark("refreshUserScripts")
         _ = try wait("\(ManagedScript.name) script row") {
             self.scriptRow(named: ManagedScript.name, in: userScripts)
         }
+        mark("findScriptRow")
         let item = try visibleScriptRow { self.scriptRow(named: ManagedScript.name, in: userScripts) }
+        mark("scriptRowVisible")
         guard Date() < deadline else { throw BridgeError("Deadline expired before script activation. Script was not run.") }
         _ = try center(item)
         var pid: pid_t = 0
@@ -408,28 +472,47 @@ final class CorelAccessibility {
         }
         try beforeActivation()
         runWasPressed = true
+        let windowsBefore = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        mark("activate")
         try doubleClick(item) // Exactly one double-click; never retry activation.
         var response: [String: Any]?
         var parseFailure: Error?
-        let responseElement = try wait("matching script response") {
-            for element in self.elements() {
-                for name in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-                    do {
-                        if let parsed = try ScriptResponse.parse(self.string(element, name), prefix: prefix) {
-                            self.responseReceived = true
-                            response = parsed
-                            return element
-                        }
-                    } catch { parseFailure = error; return element }
-                }
+        func carriesResponse(_ element: AXUIElement) -> Bool {
+            for text in values(element, [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute]) {
+                guard let text = text as? String, text.hasPrefix(prefix) else { continue }
+                do {
+                    if let parsed = try ScriptResponse.parse(text, prefix: prefix) {
+                        responseReceived = true
+                        response = parsed
+                        return true
+                    }
+                } catch { parseFailure = error; return true }
             }
+            return false
+        }
+        // The script reports through an alert window. Search new and modal windows on
+        // every poll, and the whole application only about once a second as a fallback.
+        var polls = 0
+        let responseElement = try wait("matching script response") {
+            polls += 1
+            let windows = self.attribute(self.app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            let candidates = windows.filter { window in
+                !windowsBefore.contains { CFEqual($0, window) } || self.isModalWindow(window)
+            }
+            for window in candidates {
+                if let hit = self.first(in: window, where: carriesResponse) { return hit }
+            }
+            if polls % 8 == 0 { return self.first(where: carriesResponse) }
             return nil
         }
-        _ = responseElement
+        mark("response")
         // Only dismiss the dialog that contains the exact response marker, never another alert.
-        if let dialog = modal(), elements(dialog).contains(where: { element in
-            [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains { string(element, $0).hasPrefix(prefix) }
-        }), let ok = button("OK", in: dialog) { try press(ok) }
+        let carriesMarker: (AXUIElement) -> Bool = { element in
+            [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains { self.string(element, $0).hasPrefix(prefix) }
+        }
+        let dialog = window(of: responseElement) ?? modal()
+        if let dialog, first(in: dialog, where: carriesMarker) != nil, let ok = button("OK", in: dialog) { try press(ok) }
+        mark("dismiss")
         if let error = parseFailure { throw error }
         guard let result = response else { throw BridgeError("No matching script response") }
         return result

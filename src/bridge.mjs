@@ -288,6 +288,10 @@ export class CorelBridge {
         const script = stagedPath ? `var __corelOutputPath = ${JSON.stringify(stagedPath)};\n${code}` : code;
         await writeFile(path, wrapScript(script, prefix), { mode: 0o600 });
         const response = await this.invoke(['run', this.bundleId, path, prefix, String(seconds)], signal, true, seconds);
+        // The helper reports elapsed milliseconds per phase; CORELDRAW_TIMING=1 logs them.
+        if (process.env.CORELDRAW_TIMING === '1' && Array.isArray(response.timings)) {
+          process.stderr.write(`CorelDRAW bridge timings: ${response.timings.map(t => `${t.phase} ${t.ms}ms`).join(', ')}\n`);
+        }
         if (savePath) return await verifySave(savePath, response.result, expectedDocument, previousFile);
         if (exportPath) {
           const verified = await verifyExport(stagedPath, response.result, format, imageColor);
