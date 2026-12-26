@@ -8,6 +8,7 @@ import { assertNewPath, saveJob } from './service.mjs';
 export async function prepareJobFile(bridge, args, options = {}) {
   await assertNewPath(args.outputPath);
   const prepared = await prepareCorel(bridge, args, options);
+  options.onProgress?.('Saving the job file');
   try {
     return { ...await saveJob(args.outputPath, prepared.job), native: prepared.native };
   } catch (error) {

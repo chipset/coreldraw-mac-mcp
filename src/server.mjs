@@ -6,6 +6,8 @@ import { constants, readFileSync } from 'node:fs';
 import { prepareJobFile } from '../graphtec/prepare.mjs';
 import { inspectJob, planJobProgram } from '../graphtec/service.mjs';
 import { runObjectLabelOperation } from './object-labels.mjs';
+import { activityEntry, appendActivity, readRecentActivity } from './activity-log.mjs';
+import { prompts, getPrompt } from './prompts.mjs';
 
 const versions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const { name: serverName, version: serverVersion } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -17,7 +19,9 @@ const bridge = new CorelBridge();
 const resources = [
   { uri: 'coreldraw://reference', name: 'CorelDRAW Mac reference', mimeType: 'text/plain', description: 'Target selection, native limits and safe execution/recovery.' },
   { uri: 'coreldraw://tools', name: 'CorelDRAW tool catalog', mimeType: 'application/json', description: 'Current tools and complete input schemas.' },
+  { uri: 'coreldraw://activity', name: 'Recent CorelDRAW changes', mimeType: 'application/json', description: 'The last 50 tool calls that could change a drawing or file, with outcome and Undo group. Use it to see what happened before retrying after an error.' },
 ];
+const progressIntervalMs = Number(process.env.CORELDRAW_PROGRESS_INTERVAL_MS || 5000);
 const reference = `CorelDRAW 2021 Mac local Swift Accessibility bridge.
 List documents first and pass document ids (path:... or name:...). Multiple open documents require explicit mutation targets; save_as always requires a target.
 Object tools use numeric StaticID values returned by list_objects. IDs last only for native object lifetimes; refresh after reopen or conversion.
@@ -25,13 +29,14 @@ Use save_object_labels and resolve_object_labels to refresh logical label IDs af
 Read tools do not edit artwork. Native calls require the running licensed app, unlocked desktop, Accessibility access and the Scripts inspector. Existing unrelated dialogs are left open.
 Edits use named Undo groups, not transactions. Check isError, partial and completed results. Never automatically retry an uncertain mutation. Inspect artwork and quit CorelDRAW before calling recover_bridge or the helper recover command.
 Save As and export require new paths. save_document writes only the explicitly selected drawing to its existing CDR. Raw run_javascript is trusted unrestricted Corel code with its native access.
-Production checks use pass/fail/unknown: incomplete or unavailable evidence is never a verified pass. Other Corel versions and all option combinations remain unverified.`;
+Production checks use pass/fail/unknown: incomplete or unavailable evidence is never a verified pass.
+Read coreldraw://activity for recent changes, their Undo groups and outcomes before retrying after an error. Other Corel versions and all option combinations remain unverified.`;
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const failure = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const success = (id, result) => send({ jsonrpc: '2.0', id, result });
 
-async function executeOperation(operation, signal) {
-  if (operation.graphtec) return prepareJobFile(bridge, operation.graphtec, { signal });
+async function executeOperation(operation, signal, onProgress) {
+  if (operation.graphtec) return prepareJobFile(bridge, operation.graphtec, { signal, onProgress });
   if (operation.graphtecPreflight) {
     const { path, stepMm } = operation.graphtecPreflight;
     const inspected = await inspectJob(path);
@@ -40,8 +45,27 @@ async function executeOperation(operation, signal) {
   }
   if (operation.status) return bridge.status(signal);
   if (operation.recovery) return bridge.recover(signal);
-  if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, { signal });
-  return bridge.run(operation.code, { ...operation, signal });
+  if (operation.objectLabels) return runObjectLabelOperation(bridge, operation.objectLabels, { signal, onProgress });
+  return bridge.run(operation.code, { ...operation, signal, onProgress });
+}
+
+// MCP progress notifications, sent only when the client supplied a progress token.
+function progressReporter(token) {
+  if (typeof token !== 'string' && typeof token !== 'number') return { report() {}, stop() {} };
+  const started = Date.now();
+  let progress = 0, latest = 'Started';
+  const report = message => {
+    latest = message;
+    send({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: ++progress, message } });
+  };
+  const timer = setInterval(() => report(`${latest.replace(/ \(\d+ s\)$/, '')} (${Math.round((Date.now() - started) / 1000)} s)`), progressIntervalMs);
+  timer.unref();
+  return { report, stop() { clearInterval(timer); } };
+}
+
+async function logActivity(entry) {
+  try { await appendActivity(entry); }
+  catch (error) { process.stderr.write(`Activity log write failed: ${error.message}\n`); }
 }
 
 async function dispatch(message) {
@@ -62,7 +86,7 @@ async function dispatch(message) {
     initialized = true;
     success(id, {
       protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions.at(-1),
-      capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+      capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false } },
       serverInfo: { name: serverName, version: serverVersion },
       instructions: 'Local CorelDRAW Mac JavaScript bridge. Requires running CorelDRAW, unlocked desktop, English UI, and Accessibility permission. List documents first and pass the returned document id; edits require explicit targeting when multiple documents are open and saves always do. Ids change after Save As/rename. Structured edits use Undo command groups, not rollback; batches report partial failures. UI execution is serialized. Cancellation after dispatch keeps observing until result or deadline; inspect before retrying a timeout. Native JavaScript uses host, not Node/browser APIs. The raw JavaScript tool retains unrestricted native behavior.',
     });
@@ -74,8 +98,16 @@ async function dispatch(message) {
   if (method === 'resources/read') {
     const resource = resources.find(item => item.uri === params.uri);
     if (!resource) { failure(id, -32602, 'Unknown CorelDRAW resource'); return; }
-    success(id, { contents: [{ uri: resource.uri, mimeType: resource.mimeType,
-      text: resource.uri === 'coreldraw://tools' ? JSON.stringify(tools) : reference }] });
+    const text = resource.uri === 'coreldraw://tools' ? JSON.stringify(tools)
+      : resource.uri === 'coreldraw://activity' ? JSON.stringify(await readRecentActivity())
+      : reference;
+    success(id, { contents: [{ uri: resource.uri, mimeType: resource.mimeType, text }] });
+    return;
+  }
+  if (method === 'prompts/list') { success(id, { prompts }); return; }
+  if (method === 'prompts/get') {
+    try { success(id, getPrompt(params.name, params.arguments ?? {})); }
+    catch (error) { failure(id, -32602, error.message); }
     return;
   }
   if (method !== 'tools/call') { failure(id, -32601, `Method not found: ${method}`); return; }
@@ -83,9 +115,16 @@ async function dispatch(message) {
   if (requests.has(id)) { failure(id, -32600, 'Duplicate active request id'); return; }
   const controller = new AbortController();
   requests.set(id, controller);
+  const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
+  const tool = tools.find(item => item.name === params.name);
+  const logged = tool && !tool.annotations.readOnlyHint;
+  const progress = progressReporter(params._meta?.progressToken);
+  const startedAt = Date.now();
+  let operation;
   try {
-    const operation = await buildOperation(params.name, Object.hasOwn(params, 'arguments') ? params.arguments : {});
-    const result = await executeOperation(operation, controller.signal);
+    operation = await buildOperation(params.name, args);
+    const result = await executeOperation(operation, controller.signal, progress.report);
+    if (logged) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, result }));
     const content = [{ type: 'text', text: JSON.stringify(result) }];
     if (operation.preview && result.previewPath) {
       const file = await open(result.previewPath, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -99,8 +138,10 @@ async function dispatch(message) {
     }
     success(id, { content, isError: result?.partial === true || result?.status === 'failed' });
   } catch (error) {
+    // Requests rejected while building never reached CorelDRAW, so only log dispatched ones.
+    if (logged && operation) await logActivity(activityEntry({ tool: params.name, args, operation, startedAt, error }));
     success(id, { content: [{ type: 'text', text: String(error.message || error) }], isError: true });
-  } finally { requests.delete(id); }
+  } finally { progress.stop(); requests.delete(id); }
 }
 
 function parse(line) {

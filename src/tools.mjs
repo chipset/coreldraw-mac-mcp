@@ -103,9 +103,9 @@ export async function buildOperation(name, args = {}) {
       var options=host.CreateStructCreateOptions();options.Name=${json(args.name)};
       var doc=host.CreateDocumentEx(options);doc.Unit=3;doc.ActivePage.SetSize(${args.width},${args.height});
       return {document:describeDocument(doc),name:doc.Name,unit:doc.Unit,width:doc.ActivePage.SizeWidth,height:doc.ActivePage.SizeHeight};` };
-    case 'coreldraw_create_rectangle': return {code:documentScript(args,`var shape=layer.CreateRectangle2(args.x,args.y,args.width,args.height);return describeShape(shape);`,{mutates:true,label:'MCP rectangle'})};
-    case 'coreldraw_create_ellipse': return {code:documentScript(args,`var shape=layer.CreateEllipse(args.x,args.y+args.height,args.x+args.width,args.y);return describeShape(shape);`,{mutates:true,label:'MCP ellipse'})};
-    case 'coreldraw_create_text': return {code:documentScript(args,`var shape=layer.CreateArtisticText(args.x,args.y,args.text);return describeShape(shape);`,{mutates:true,label:'MCP text'})};
+    case 'coreldraw_create_rectangle': return {label:'MCP rectangle',code:documentScript(args,`var shape=layer.CreateRectangle2(args.x,args.y,args.width,args.height);return describeShape(shape);`,{mutates:true,label:'MCP rectangle'})};
+    case 'coreldraw_create_ellipse': return {label:'MCP ellipse',code:documentScript(args,`var shape=layer.CreateEllipse(args.x,args.y+args.height,args.x+args.width,args.y);return describeShape(shape);`,{mutates:true,label:'MCP ellipse'})};
+    case 'coreldraw_create_text': return {label:'MCP text',code:documentScript(args,`var shape=layer.CreateArtisticText(args.x,args.y,args.text);return describeShape(shape);`,{mutates:true,label:'MCP text'})};
     case 'coreldraw_run_javascript': {
       try { new vm.Script(`(function(){\n${args.code}\n})`); }
       catch (error) { throw new Error(`Invalid JavaScript: ${error.message}`); }

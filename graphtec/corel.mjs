@@ -189,21 +189,23 @@ for(var l=0;l<expected.layers.length;l++)for(var i=0;i<expected.layers[l].object
 return {documentId:expected.source.documentId,sourcePageIndex:expected.source.pageIndex,pageIndex:before+1,pageCount:doc.Pages.Count,unit:doc.Unit,copyCount:copyCount,copiedIds:copiedIds,cutLayer:expected.cutLayer,markLayer:'Graphtec Type 2 Marks',marks:4};`};
 }
 
-export async function captureCorel(bridge, args = {}, { signal } = {}) {
+export async function captureCorel(bridge, args = {}, { signal, onProgress } = {}) {
   signal?.throwIfAborted();
   const operation = buildCaptureOperation(args);
-  const capture = await bridge.run(documentScript(operation.args,operation.body,operation), { signal });
+  onProgress?.('Reading source artwork and cut paths');
+  const capture = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress });
   if (Buffer.byteLength(JSON.stringify(capture),'utf8') > MAX_NATIVE_BYTES) throw new Error('Native Corel capture exceeds byte budget');
   return capture;
 }
 
-export async function prepareCorel(bridge, args = {}, { signal } = {}) {
-  const capture = await captureCorel(bridge,args,{ signal });
+export async function prepareCorel(bridge, args = {}, { signal, onProgress } = {}) {
+  const capture = await captureCorel(bridge,args,{ signal, onProgress });
   signal?.throwIfAborted();
   const options = Object.fromEntries(['sheetWidthMm','sheetHeightMm','lengthMm','thicknessMm','gapMm','name'].filter(key => args[key] !== undefined).map(key => [key,args[key]]));
   const job = validateJob(createJob(capture,options));
   const operation = buildApplyOperation(capture,job);
   signal?.throwIfAborted();
-  const native = await bridge.run(documentScript(operation.args,operation.body,operation), { signal });
+  onProgress?.('Creating the print-and-cut page');
+  const native = await bridge.run(documentScript(operation.args,operation.body,operation), { signal, onProgress });
   return {job,native};
 }

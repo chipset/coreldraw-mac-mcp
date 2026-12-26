@@ -234,7 +234,7 @@ const addressFor = ({ path, fingerprint }) => ({ path, fingerprint });
 const isDescendant = (node, group) => node.path.length > group.path.length &&
   group.path.every((step, index) => node.path[index] === step);
 
-export async function runObjectLabelOperation(bridge, args, { signal } = {}) {
+export async function runObjectLabelOperation(bridge, args, { signal, onProgress } = {}) {
   if (args.mode !== 'save' && args.mode !== 'resolve') throw new Error('Invalid object-label operation');
   if (typeof args.document !== 'string' || !args.document.startsWith('path:')) {
     throw new Error('Object labels require an exact saved CDR path: selector');
@@ -264,7 +264,7 @@ export async function runObjectLabelOperation(bridge, args, { signal } = {}) {
   if (manifest && manifest.sha256 !== witness.sha256) throw new Error('The saved CDR changed since labeling; create a fresh manifest');
   const pageIndex = saving ? args.pageIndex : manifest.page.index;
   const script = documentScript({ document: args.document, pageIndex }, snapshotBody);
-  const snapshot = await bridge.run(script, { signal });
+  const snapshot = await bridge.run(script, { signal, onProgress });
   const index = inspectSnapshot(snapshot, manifest?.version ?? version);
   if (manifest && fingerprint(index.page) !== fingerprint(manifest.page)) throw new Error('Object-label page metadata changed');
   if (pageIndex !== undefined && snapshot.page.index !== pageIndex) throw new Error('Native object-label page did not match the requested page');

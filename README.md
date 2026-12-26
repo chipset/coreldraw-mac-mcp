@@ -189,6 +189,18 @@ The helper writes a managed `CorelDrawMCP.js` into CorelDRAW's User Scripts dire
 
 Native execution is serialized across server instances. Stdout carries MCP messages; diagnostics go to stderr. Structured edits use named Undo groups, which **do not provide transactions or rollback**. Native failures can leave partial edits. Batch responses report completed work, surviving IDs, the failed index, and unattempted items. Inspect both the response and drawing before retrying; use CorelDRAW's Undo when appropriate.
 
+### Activity log
+
+Every tool call that can change a drawing or write a file is appended to `~/Library/Logs/coreldraw-mcp/activity.jsonl` once it reaches CorelDRAW. Each line records the time, duration, tool, document, Undo group name, arguments, outcome (`ok`, `partial` or `error`), any error, and a bounded copy of the result. Errors whose wording says the drawing may already have changed are marked `uncertain: true`. Raw JavaScript is recorded by SHA-256 and length only. Read-only calls are not logged. The file rolls over to `activity.1.jsonl` past 5 MB.
+
+MCP clients can read the last 50 entries from the `coreldraw://activity` resource, which is the first thing to check after an error and before retrying.
+
+### Progress and prompts
+
+When a client sends a progress token with a tool call, the server sends MCP progress notifications: when a request is waiting behind another one, when it starts in CorelDRAW, at each stage of Graphtec preparation, and every 5 seconds while it runs.
+
+The server also offers MCP prompts that walk through common workflows with these tools: `prepare_print_and_cut`, `preflight_for_print`, `build_gang_sheet` and `personalize_from_list`. In clients that support prompts they usually appear as slash commands.
+
 **A timeout or error after activation can mean the drawing already changed. There are no automatic retries.** A durable in-flight record blocks later scripts if no matching terminal response was observed, including after a crash. To recover:
 
 1. Inspect the drawing and save any work you need.
@@ -216,6 +228,8 @@ Set environment variables in your MCP client's server configuration before it la
 | `CORELDRAW_HELPER` | The built `native/coreldraw-bridge` inside this repository |
 | `CORELDRAW_TIMEOUT_SECONDS` | `30`; supported native execution range is 1–120 seconds |
 | `CORELDRAW_DEBUG` | Set to `1` for native Accessibility diagnostics |
+| `CORELDRAW_ACTIVITY_LOG` | `~/Library/Logs/coreldraw-mcp/activity.jsonl`; set a path to move it or `off` to disable it |
+| `CORELDRAW_PROGRESS_INTERVAL_MS` | `5000`; how often a running call sends a progress update |
 
 The bundle ID and scripts directory must refer to the same installed CorelDRAW version. Changing them does not establish support for that release. For example, a different release needs both set together, following its own bundle identifier and `CorelDRAW Graphics Suite <year>` folder:
 

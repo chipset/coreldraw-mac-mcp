@@ -137,10 +137,12 @@ export class CorelBridge {
     this.helper = helper; this.bundleId = bundleId; this.timeoutSeconds = timeoutSeconds;
     this.timeoutGraceMs = timeoutGraceMs; this.tempRoot = tempRoot;
     this.queue = Promise.resolve();
+    this.pending = 0;
   }
 
   serial(action) {
-    const next = this.queue.then(action);
+    this.pending++;
+    const next = this.queue.then(action).finally(() => { this.pending--; });
     this.queue = next.catch(() => {});
     return next;
   }
@@ -190,9 +192,12 @@ export class CorelBridge {
     });
   }
 
-  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, preview = false } = {}) {
+  run(code, { signal, savePath, expectedDocument, saveInPlace = false, exportPath, format, preview = false, onProgress } = {}) {
+    const report = message => { try { onProgress?.(message); } catch {} };
+    if (this.pending) report('Waiting for an earlier CorelDRAW request to finish');
     return this.serial(async () => {
       if (signal?.aborted) throw new Error('Request cancelled before execution');
+      report('Running in CorelDRAW');
       // Recheck at dispatch because another request may have saved this path while queued.
       if (savePath && exportPath) throw new Error('A request cannot save and export simultaneously');
       if (exportPath && (!isAbsolute(exportPath) || !['png', 'pdf', 'svg'].includes(format))) throw new Error('Export requires an absolute path and supported format');

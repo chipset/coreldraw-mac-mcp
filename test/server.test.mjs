@@ -7,12 +7,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCalibrationJob } from '../graphtec/job.mjs';
 
-async function client(t, helperBody = 'console.log(JSON.stringify({ok:true,running:true,accessibilityTrusted:false}));') {
+async function client(t, helperBody = 'console.log(JSON.stringify({ok:true,running:true,accessibilityTrusted:false}));', env = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'corel-mcp-test-'));
   const helper = join(dir, 'helper.mjs');
   await writeFile(helper, '#!/usr/bin/env node\n'+helperBody, { mode: 0o700 });
   const child = spawn(process.execPath, [fileURLToPath(new URL('../src/server.mjs', import.meta.url))], {
-    env: { ...process.env, CORELDRAW_HELPER: helper }, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, CORELDRAW_HELPER: helper, CORELDRAW_ACTIVITY_LOG: join(dir, 'activity.jsonl'), ...env }, stdio: ['pipe', 'pipe', 'pipe'],
   });
   t.after(async () => { child.kill(); await rm(dir, { recursive: true, force: true }); });
   const waiting = new Map();
@@ -46,7 +46,7 @@ test('MCP initializes, lists all tools, serves real helper status and ping', asy
   const c = await client(t);
   const init = await c.send('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.result.protocolVersion, '2025-11-25');
-  assert.deepEqual(init.result.capabilities, { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } });
+  assert.deepEqual(init.result.capabilities, { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false } });
   c.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   const catalog = await c.send('tools/list');
   assert.ok(catalog.result.tools.length > 8);
@@ -170,4 +170,86 @@ test('MCP preview returns verified PNG bytes as an image content block', async t
   assert.equal(response.result.content[1].mimeType,'image/png');
   assert.equal(response.result.content[1].data,png);
   assert.equal(JSON.parse(response.result.content[0].text).pixelWidth,1);
+});
+
+// Helper double that answers every run with a fixed script result.
+const runHelper = result => `
+  import { readFileSync } from 'node:fs';
+  const [command, , , prefix] = process.argv.slice(2);
+  if (command !== 'run') { console.log(JSON.stringify({ ok: true })); process.exit(0); }
+  setTimeout(() => console.log(JSON.stringify({ ok: true, result: ${JSON.stringify(result)} })), 120);
+`;
+
+async function initialized(c) {
+  await c.send('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+}
+
+test('mutating calls are logged with outcome and read back as a resource; reads are not logged', async t => {
+  const c = await client(t, runHelper({ shapeId: 7 }));
+  await initialized(c);
+  const created = await c.send('tools/call', { name: 'coreldraw_create_rectangle', arguments: { x: 1, y: 2, width: 3, height: 4 } });
+  assert.equal(created.result.isError, false);
+  await c.send('tools/call', { name: 'coreldraw_list_documents', arguments: {} });
+  await c.send('tools/call', { name: 'coreldraw_run_javascript', arguments: { code: 'return 1;' } });
+  const rejected = await c.send('tools/call', { name: 'coreldraw_create_rectangle', arguments: { x: 1 } });
+  assert.equal(rejected.result.isError, true);
+  const read = await c.send('resources/read', { uri: 'coreldraw://activity' });
+  const { enabled, entries } = JSON.parse(read.result.contents[0].text);
+  assert.equal(enabled, true);
+  assert.deepEqual(entries.map(entry => entry.tool), ['coreldraw_create_rectangle', 'coreldraw_run_javascript']);
+  assert.equal(entries[0].outcome, 'ok');
+  assert.equal(entries[0].undoGroup, 'MCP rectangle');
+  assert.deepEqual(entries[0].result, { shapeId: 7 });
+  assert.equal(entries[1].arguments.codeLength, 9);
+  assert.equal(entries[1].arguments.code, undefined);
+});
+
+test('failed dispatches are logged as uncertain errors', async t => {
+  const c = await client(t, `console.log(JSON.stringify({ ok: false, error: 'Timed out; the script may have already executed.' })); process.exitCode = 1;`);
+  await initialized(c);
+  const result = await c.send('tools/call', { name: 'coreldraw_create_text', arguments: { x: 0, y: 0, text: 'hi' } });
+  assert.equal(result.result.isError, true);
+  const { entries } = JSON.parse((await c.send('resources/read', { uri: 'coreldraw://activity' })).result.contents[0].text);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].outcome, 'error');
+  assert.equal(entries[0].uncertain, true);
+});
+
+test('the activity log can be turned off', async t => {
+  const c = await client(t, runHelper(null), { CORELDRAW_ACTIVITY_LOG: 'off' });
+  await initialized(c);
+  await c.send('tools/call', { name: 'coreldraw_create_rectangle', arguments: { x: 1, y: 2, width: 3, height: 4 } });
+  const read = JSON.parse((await c.send('resources/read', { uri: 'coreldraw://activity' })).result.contents[0].text);
+  assert.deepEqual(read, { enabled: false, entries: [] });
+});
+
+test('progress notifications follow the client token and stop with the call', async t => {
+  const c = await client(t, runHelper(1), { CORELDRAW_PROGRESS_INTERVAL_MS: '40' });
+  await initialized(c);
+  const result = await c.send('tools/call', { name: 'coreldraw_list_documents', arguments: {}, _meta: { progressToken: 'p1' } });
+  assert.equal(result.result.isError, false);
+  const notes = c.messages.filter(message => message.method === 'notifications/progress');
+  assert.ok(notes.length >= 2, JSON.stringify(notes));
+  assert.ok(notes.every(note => note.params.progressToken === 'p1'));
+  assert.deepEqual(notes.map(note => note.params.progress), notes.map((_, i) => i + 1));
+  assert.equal(notes[0].params.message, 'Running in CorelDRAW');
+  assert.ok(notes.slice(1).some(note => /Running in CorelDRAW \(\d+ s\)/.test(note.params.message)));
+  const count = notes.length;
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(c.messages.filter(message => message.method === 'notifications/progress').length, count);
+  await c.send('tools/call', { name: 'coreldraw_list_documents', arguments: {} });
+  assert.equal(c.messages.filter(message => message.method === 'notifications/progress').length, count);
+});
+
+test('prompts are listed and rendered with their arguments', async t => {
+  const c = await client(t);
+  await initialized(c);
+  const list = await c.send('prompts/list');
+  assert.deepEqual(list.result.prompts.map(prompt => prompt.name), ['prepare_print_and_cut', 'preflight_for_print', 'build_gang_sheet', 'personalize_from_list']);
+  const prompt = await c.send('prompts/get', { name: 'prepare_print_and_cut', arguments: { document: 'name:Stickers', output_path: '/tmp/job.graphtec.json', cut_layer: 'Cut' } });
+  const text = prompt.result.messages[0].content.text;
+  assert.match(text, /name:Stickers/);
+  assert.match(text, /cutLayer "Cut"/);
+  assert.equal((await c.send('prompts/get', { name: 'prepare_print_and_cut', arguments: { document: 'x' } })).error.code, -32602);
+  assert.equal((await c.send('prompts/get', { name: 'nope' })).error.code, -32602);
 });
