@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/advanced-artwork.mjs && node --check src/advanced-style.mjs && node --check src/bridge.mjs && node --check src/document.mjs && node --check src/document-lifecycle.mjs && node --check src/editor.mjs && node --check src/files.mjs && node --check src/gang-sheet.mjs && node --check src/inspection.mjs && node --check src/object-labels.mjs && node --check src/object-operations.mjs && node --check src/pages.mjs && node --check src/print-production.mjs && node --check src/server.mjs && node --check src/tools.mjs && node --check src/workflows.mjs && node --check examples/accept-production.mjs && node --check graphtec/cli.mjs && node --check graphtec/corel.mjs && node --check graphtec/job.mjs && node --check graphtec/prepare.mjs && node --check graphtec/service.mjs && node --check graphtec/transport.mjs",
+    "check": "for f in src/*.mjs graphtec/*.mjs examples/*.mjs test/*.mjs; do node --check \"$f\" || exit 1; done",
     "native:consolidation": "node examples/accept-consolidation.mjs",
     "native:production": "node examples/accept-production.mjs",
     "sender": "node graphtec/cli.mjs",

@@ -1,3 +1,4 @@
+import { defineTool } from './tool-schema.mjs';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
@@ -16,12 +17,7 @@ const common = {
   manifestPath: { type: 'string', minLength: 1, maxLength: 4096 },
 };
 
-const tool = (suffix, description, properties, required, readOnly = false) => ({
-  name: 'coreldraw_' + suffix,
-  description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: false, idempotentHint: readOnly, openWorldHint: false },
-});
+const tool = (suffix, description, properties, required, readOnly = false) => defineTool('coreldraw_' + suffix, description, properties, required, { readOnly, destructive: false });
 
 export const objectLabelTools = [
   tool('save_object_labels', 'Create a new local JSON manifest for labels on one page of a saved, clean CDR. Supply namedShapes or textFields from scene creation as labels. An optional groupId preserves the source group for personalization. Reopening the unchanged CDR can resolve fresh StaticIDs. Ambiguity, file changes and unavailable evidence fail safely.', {

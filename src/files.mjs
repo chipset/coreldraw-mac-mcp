@@ -1,6 +1,8 @@
-import { lstat, stat, access } from 'node:fs/promises';
+import { defineTool } from './tool-schema.mjs';
+import { lstat, access } from 'node:fs/promises';
+import { assertNewOutput } from './output-path.mjs';
 import { constants } from 'node:fs';
-import { dirname, extname, isAbsolute } from 'node:path';
+import { extname, isAbsolute } from 'node:path';
 
 const filePath = { type: 'string', minLength: 1, maxLength: 4096 };
 const dpi = { type: 'integer', minimum: 36, maximum: 1200 };
@@ -19,10 +21,7 @@ const pdf = { type: 'object', additionalProperties: false, properties: {
   bleedMm: { type: 'number', minimum: 0, maximum: 100, multipleOf: 0.01 },
   colorDpi: dpi,
 } };
-const tool = (name, description, properties, required, readOnly = false) => ({ name, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: false, openWorldHint: false },
-});
+const tool = (name, description, properties, required, readOnly = false) => defineTool(name, description, properties, required, { readOnly });
 
 export const fileTools = [
   tool('coreldraw_save_as', 'Save an explicitly selected document to a NEW absolute .cdr path. Existing files are refused. Verifies source identity, shape count, native association and file signature; parent directory must exist.', {
@@ -126,15 +125,7 @@ function pdfBody(options) {
   `;
 }
 
-async function newOutput(path, extension) {
-  if (typeof path !== 'string' || !isAbsolute(path)) throw new Error('Output path must be absolute');
-  if (path.includes('\0')) throw new Error('Output path contains a null byte');
-  if (extname(path).toLowerCase() !== '.' + extension) throw new Error(`Output extension must be .${extension}`);
-  try { await lstat(path); throw new Error('Output target already exists; overwriting is disabled'); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
-  try { if (!(await stat(dirname(path))).isDirectory()) throw new Error(); }
-  catch { throw new Error('Output parent directory must exist'); }
-}
+const newOutput = (path, extension) => assertNewOutput(path, { extension });
 
 export async function buildFileOperation(name, args = {}) {
   if (!fileTools.some(item => item.name === name)) return null;

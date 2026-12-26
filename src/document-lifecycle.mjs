@@ -1,3 +1,4 @@
+import { defineTool } from './tool-schema.mjs';
 import { access, lstat, realpath } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -9,11 +10,7 @@ const existingDocument = { ...explicitDocument, pattern: '^path:/.*\\.[Cc][Dd][R
   description: 'Exact path: document ID of an existing CDR returned by list_documents.' };
 const target = { document: explicitDocument };
 const filePath = { type: 'string', minLength: 1, maxLength: 4096 };
-const tool = (suffix, description, properties) => ({
-  name: `coreldraw_${suffix}`, description,
-  inputSchema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false },
-  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-});
+const tool = (suffix, description, properties) => defineTool(`coreldraw_${suffix}`, description, properties, Object.keys(properties));
 
 export const documentLifecycleTools = [
   tool('open_document', 'Open a regular local CDR at an absolute path. Activates the existing window if that exact file is already open.', { path: filePath }),

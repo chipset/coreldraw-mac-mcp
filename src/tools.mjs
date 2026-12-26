@@ -1,3 +1,4 @@
+import { defineTool } from './tool-schema.mjs';
 import vm from 'node:vm';
 import { documentProperty, documentTools, documentRuntime, documentScript, json } from './document.mjs';
 import { editorTools, buildEditorOperation } from './editor.mjs';
@@ -17,11 +18,7 @@ const coordinate = { type: 'number', minimum: -1000000, maximum: 1000000 };
 const dimension = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
 const position = { x: coordinate, y: coordinate };
 const bounds = { ...position, width: dimension, height: dimension };
-const makeTool = (name, description, properties = {}, required = [], readOnly = false) => ({
-  name, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false },
-});
+const makeTool = (name, description, properties = {}, required = [], readOnly = false) => defineTool(name, description, properties, required, { readOnly });
 
 export const tools = [
   makeTool('coreldraw_status', 'Inspect CorelDRAW, Accessibility permission, and the Scripts inspector at the moment of the check. When visible through Accessibility, reports a covering application or a modal dialog. Does not launch or activate CorelDRAW or change its UI.', {}, [], true),
@@ -62,7 +59,12 @@ export function validateSchema(rule, value, key = 'arguments') {
     if (!matched) throw new Error(`${key} does not match an allowed schema`);
   }
   const type = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
-  if (rule.type && (rule.type === 'integer' ? !Number.isInteger(value) : type !== rule.type) || type === 'number' && !Number.isFinite(value)) throw new Error(`${key} must be a finite ${rule.type || 'number'}`);
+  if (type === 'number' && !Number.isFinite(value)) throw new Error(`${key} must be a finite number`);
+  if (rule.type) {
+    const allowed = Array.isArray(rule.type) ? rule.type : [rule.type];
+    const matches = allowed.some(expected => expected === type || expected === 'integer' && Number.isInteger(value) || expected === 'number' && type === 'number');
+    if (!matches) throw new Error(`${key} must be ${allowed.map(expected => /^[aeiou]/.test(expected) ? 'an ' + expected : 'a ' + expected).join(' or ')}`);
+  }
   if (rule.enum && !rule.enum.includes(value)) throw new Error(`${key} must be one of ${rule.enum.join(', ')}`);
   if (rule.const !== undefined && value !== rule.const) throw new Error(`${key} has an unsupported value`);
   if (rule.minimum !== undefined && value < rule.minimum || rule.maximum !== undefined && value > rule.maximum || rule.exclusiveMinimum !== undefined && value <= rule.exclusiveMinimum || rule.exclusiveMaximum !== undefined && value >= rule.exclusiveMaximum) throw new Error(`${key} is outside the supported range`);
@@ -71,7 +73,6 @@ export function validateSchema(rule, value, key = 'arguments') {
     if (rule.pattern && !(new RegExp(rule.pattern)).test(value)) throw new Error(`${key} has an invalid format`);
   }
   if (type === 'number' && rule.multipleOf && Math.abs(value / rule.multipleOf - Math.round(value / rule.multipleOf)) > 1e-8) throw new Error(`${key} must be a multiple of ${rule.multipleOf}`);
-  if (rule.type === 'integer' && (!Number.isInteger(value))) throw new Error(`${key} must be an integer`);
   if (type === 'array') {
     if (rule.minItems !== undefined && value.length < rule.minItems || rule.maxItems !== undefined && value.length > rule.maxItems) throw new Error(`${key} has an invalid item count`);
     if (rule.uniqueItems && new Set(value.map(item => JSON.stringify(item))).size !== value.length) throw new Error(`${key} contains duplicate items`);

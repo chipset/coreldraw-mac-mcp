@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, writeFile, rm, lstat, open, realpath, link } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, open, realpath, link } from 'node:fs/promises';
+import { assertNewOutput } from './output-path.mjs';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, isAbsolute, dirname } from 'node:path';
@@ -202,8 +203,7 @@ export class CorelBridge {
         }
         previousFile = (await readCdrFile(savePath, 'Save in place refused', true)).info;
       } else if (savePath || exportPath) {
-        try { await lstat(savePath || exportPath); throw new Error('Save/export target already exists; overwriting is disabled'); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        await assertNewOutput(savePath || exportPath);
       }
       const dir = await mkdtemp(join(this.tempRoot, 'coreldraw-mcp-'));
       const prefix = `CORELDRAW_MCP_${randomUUID()}:`;

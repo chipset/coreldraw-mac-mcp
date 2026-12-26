@@ -6,7 +6,7 @@ final class RecoveryTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let script = directory.appendingPathComponent("CodexMCP.js")
+        let script = directory.appendingPathComponent(ManagedScript.fileName)
         try (ManagedScript.header + "host.CreateDocument();").write(to: script, atomically: true, encoding: .utf8)
         let state = RecoveryState(url: directory.appendingPathComponent("in-flight.json"))
         try state.begin(prefix: "mutation", bundleID: "real.corel", managedPath: script.path)
@@ -14,6 +14,19 @@ final class RecoveryTests: XCTestCase {
         XCTAssertThrowsError(try state.recover(bundleID: "real.corel", applicationIsRunning: { _ in true }))
         XCTAssertTrue(state.required)
         XCTAssertTrue(try String(contentsOf: script).contains("CreateDocument"))
+        try state.recover(bundleID: "real.corel", applicationIsRunning: { _ in false })
+        XCTAssertFalse(state.required)
+        XCTAssertEqual(try String(contentsOf: script), ManagedScript.idle)
+    }
+
+    func testRecoveryAcceptsRecordsForTheLegacyScriptName() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent(ManagedScript.legacyFileName)
+        try (ManagedScript.header + "host.CreateDocument();").write(to: script, atomically: true, encoding: .utf8)
+        let state = RecoveryState(url: directory.appendingPathComponent("in-flight.json"))
+        try state.begin(prefix: "mutation", bundleID: "real.corel", managedPath: script.path)
         try state.recover(bundleID: "real.corel", applicationIsRunning: { _ in false })
         XCTAssertFalse(state.required)
         XCTAssertEqual(try String(contentsOf: script), ManagedScript.idle)

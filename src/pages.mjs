@@ -1,12 +1,9 @@
+import { defineTool } from './tool-schema.mjs';
 const index = { type: 'integer', minimum: 1, maximum: 2147483647 };
 const size = { type: 'number', exclusiveMinimum: 0, maximum: 1e6 };
 const name = { type: 'string', minLength: 1, maxLength: 255 };
 const boolean = { type: 'boolean' };
-const tool = (suffix, description, properties = {}, required = [], readOnly = false) => ({
-  name: `coreldraw_${suffix}`, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false },
-});
+const tool = (suffix, description, properties = {}, required = [], readOnly = false) => defineTool(`coreldraw_${suffix}`, description, properties, required, { readOnly });
 
 export const pageTools = [
   tool('list_pages', 'List target-document pages in batches of up to 100, dimensions in document units and the active page index. Omitted offset/limit use 0/100. Continue using nextOffset until null. Native names beyond 255 characters are clipped with nameTruncated.', { offset: { type: 'integer', minimum: 0, maximum: 2147483647 }, limit: { type: 'integer', minimum: 1, maximum: 100 } }, [], true),

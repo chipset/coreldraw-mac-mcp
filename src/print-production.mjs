@@ -1,10 +1,7 @@
+import { defineTool } from './tool-schema.mjs';
 const identifier = { type: 'string', minLength: 1, maxLength: 255, pattern: '^[^\\x00-\\x1f]+$' };
 const ids = { type: 'array', items: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, minItems: 1, maxItems: 100, uniqueItems: true };
-const tool = (name, description, properties, required = [], readOnly = true) => ({
-  name: `coreldraw_${name}`, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false },
-});
+const tool = (name, description, properties, required = [], readOnly = true) => defineTool(`coreldraw_${name}`, description, properties, required, { readOnly });
 
 export const printProductionTools = [
   tool('list_spot_palettes', 'Read bounded CorelDRAW open color palette identifiers for named native spot colors. Does not open palettes or infer which individual swatches are spot inks.', {}),

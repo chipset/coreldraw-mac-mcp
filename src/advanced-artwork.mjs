@@ -1,12 +1,9 @@
+import { defineTool } from './tool-schema.mjs';
 const id = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const coordinate = { type: 'number', minimum: -1e6, maximum: 1e6 };
 const nodeIndex = { type: 'integer', minimum: 1, maximum: 1000000 };
 
-function tool(suffix, description, properties, required) {
-  return { name: `coreldraw_${suffix}`, description,
-    inputSchema: { type: 'object', properties, required, additionalProperties: false },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } };
-}
+const tool = (suffix, description, properties, required) => defineTool(`coreldraw_${suffix}`, description, properties, required);
 
 export const advancedArtworkTools = [
   tool('trace_bitmap', 'PowerTRACE one native bitmap in logo mode and keep the source. Returns the new vector shape IDs. Use a transparent or contrasting background and review the result before production.', {

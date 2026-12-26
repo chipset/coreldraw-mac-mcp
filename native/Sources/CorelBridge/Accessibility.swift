@@ -145,7 +145,7 @@ final class CorelAccessibility {
             if role == "AXWebArea" { return }
             if role == kAXRowRole {
                 switch label(element) {
-                case "CodexMCP": script = element; return
+                case ManagedScript.name: script = element; return
                 case "JavaScript": section = element
                 default: break
                 }
@@ -395,10 +395,10 @@ final class CorelAccessibility {
         // Refreshing User Scripts discovers the managed script and re-reads its contents.
         let javascript = try expandRow(named: "JavaScript")
         let userScripts = try expandRow(named: "User Scripts", in: javascript, refresh: true)
-        _ = try wait("CodexMCP script row") {
-            self.scriptRow(named: "CodexMCP", in: userScripts)
+        _ = try wait("\(ManagedScript.name) script row") {
+            self.scriptRow(named: ManagedScript.name, in: userScripts)
         }
-        let item = try visibleScriptRow { self.scriptRow(named: "CodexMCP", in: userScripts) }
+        let item = try visibleScriptRow { self.scriptRow(named: ManagedScript.name, in: userScripts) }
         guard Date() < deadline else { throw BridgeError("Deadline expired before script activation. Script was not run.") }
         _ = try center(item)
         var pid: pid_t = 0

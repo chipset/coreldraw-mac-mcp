@@ -1,13 +1,10 @@
+import { defineTool } from './tool-schema.mjs';
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const positive = { type: 'number', exclusiveMinimum: 0, maximum: 1000000 };
 const id = integer(1, Number.MAX_SAFE_INTEGER);
 const limits = { limit: integer(1, 500), maxShapes: integer(1, 5000) };
 const query = { type: 'string', minLength: 1, maxLength: 500 };
-const tool = (suffix, description, properties, required = []) => ({
-  name: `coreldraw_${suffix}`, description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-});
+const tool = (suffix, description, properties, required = []) => defineTool(`coreldraw_${suffix}`, description, properties, required, { readOnly: true });
 
 export const inspectionTools = [
   tool('find_objects', 'Find active-page objects by literal name/text substrings and numeric native shape type. Filters combine with AND; case insensitive and recursive through groups by default. Returns bounded scalar metadata and explicit incomplete/truncated flags. Text search reads at most 10000 characters per story; longer stories make the scan incomplete. Object reports share a 128 KiB UTF-8 JSON budget.', {

@@ -1,3 +1,4 @@
+import { defineTool } from './tool-schema.mjs';
 const integer = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
 const number = (minimum, maximum) => ({ type: 'number', minimum, maximum });
 const boolean = { type: 'boolean' };
@@ -7,12 +8,7 @@ const angle = number(-360, 360);
 const frame = { frameId: id };
 const gradientTypes = ['linear', 'radial', 'conical', 'square'];
 
-const tool = (suffix, description, properties, required, readOnly = false) => ({
-  name: `coreldraw_${suffix}`,
-  description,
-  inputSchema: { type: 'object', properties, required, additionalProperties: false },
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false },
-});
+const tool = (suffix, description, properties, required, readOnly = false) => defineTool(`coreldraw_${suffix}`, description, properties, required, { readOnly });
 
 export const advancedStyleTools = [
   tool('set_fountain_fill', 'Set and read back a native linear, radial, conical or square RGB fountain fill on one shape. Stop positions are increasing integer percentages including 0 and 100. Angle is in degrees and applies to linear, conical and square fills.', {

@@ -2,6 +2,11 @@ import Foundation
 import Darwin
 
 enum ManagedScript {
+    // CorelDRAW lists a script by its file name without the extension.
+    static let name = "CorelDrawMCP"
+    static let fileName = name + ".js"
+    // Earlier releases used this name; recovery records may still point at it.
+    static let legacyFileName = "CodexMCP.js"
     static let header = "// Managed by coreldraw-mcp. Do not edit.\n"
     static let idle = header + "alert('CorelDRAW MCP is idle. Run a tool from your MCP client.');\n"
     static func reset(at url: URL) throws {
@@ -46,7 +51,7 @@ struct RecoveryState {
             throw BridgeError("Quit CorelDRAW after inspecting and saving your documents before recovery. Recovery requires the application to be stopped.")
         }
         let record = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
-        guard let path = record?["managedPath"] as? String, path.hasPrefix("/"), URL(fileURLWithPath: path).lastPathComponent == "CodexMCP.js" else {
+        guard let path = record?["managedPath"] as? String, path.hasPrefix("/"), [ManagedScript.fileName, ManagedScript.legacyFileName].contains(URL(fileURLWithPath: path).lastPathComponent) else {
             throw BridgeError("Recovery record has no valid managed script path")
         }
         try ManagedScript.reset(at: URL(fileURLWithPath: path))

@@ -185,7 +185,7 @@ After saving a clean CDR, pass the scene's `namedShapes` as `labels` to `coreldr
 
 ## Execution, errors, and recovery
 
-The helper writes a managed `CodexMCP.js` into CorelDRAW's User Scripts directory, runs it once through Accessibility, reads a request-specific JSON alert, and leaves an idle script. It refuses to overwrite an existing unmanaged script of that name. Before dispatch, it checks that the actual click point belongs to CorelDRAW's Scripts window. Covered targets fail before execution.
+The helper writes a managed `CorelDrawMCP.js` into CorelDRAW's User Scripts directory, runs it once through Accessibility, reads a request-specific JSON alert, and leaves an idle script. It refuses to overwrite an existing unmanaged script of that name. Earlier releases used `CodexMCP.js`; the helper removes that file once it confirms the file is its own and no recovery is pending. Before dispatch, it checks that the actual click point belongs to CorelDRAW's Scripts window. Covered targets fail before execution.
 
 Native execution is serialized across server instances. Stdout carries MCP messages; diagnostics go to stderr. Structured edits use named Undo groups, which **do not provide transactions or rollback**. Native failures can leave partial edits. Batch responses report completed work, surviving IDs, the failed index, and unattempted items. Inspect both the response and drawing before retrying; use CorelDRAW's Undo when appropriate.
 
@@ -217,7 +217,18 @@ Set environment variables in your MCP client's server configuration before it la
 | `CORELDRAW_TIMEOUT_SECONDS` | `30`; supported native execution range is 1–120 seconds |
 | `CORELDRAW_DEBUG` | Set to `1` for native Accessibility diagnostics |
 
-The bundle ID and scripts directory must refer to the same installed CorelDRAW version. Changing them does not establish support for that release.
+The bundle ID and scripts directory must refer to the same installed CorelDRAW version. Changing them does not establish support for that release. For example, a different release needs both set together, following its own bundle identifier and `CorelDRAW Graphics Suite <year>` folder:
+
+```json
+"env": {
+  "CORELDRAW_BUNDLE_ID": "com.corel.coreldrawsuite.<year>.coreldraw",
+  "CORELDRAW_SCRIPT_DIR": "/Users/you/Library/Application Support/Corel/CorelDRAW Graphics Suite <year>/Draw/Scripts"
+}
+```
+
+Find the bundle ID with `osascript -e 'id of app "CorelDRAW <year>"'`.
+
+Exports and Graphtec files are first written to a hidden `.coreldraw-export-*` or `.graphtec-write-*` folder beside the destination, then published without overwriting. Those folders are removed afterwards, but a crash or forced quit can leave one behind; it is safe to delete.
 
 ## Development and verification
 

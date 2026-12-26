@@ -1,3 +1,4 @@
+import { defineTool } from './tool-schema.mjs';
 // CorelDRAW 2021 API references: https://community.coreldraw.com/sdk/api/draw/23/
 // m/{curve.createsubpath,subpath.appendcurvesegment2,fill.applyfountainfill,
 // outline.setproperties,shape.weld,shape.trim,shape.intersect,shape.createcontour}
@@ -17,10 +18,7 @@ const segment = { anyOf: [
   object({ type: { type: 'string', enum: ['line'] }, x: coordinate, y: coordinate }, ['type', 'x', 'y']),
   object({ type: { type: 'string', enum: ['cubic'] }, x: coordinate, y: coordinate, c1: point, c2: point }, ['type', 'x', 'y', 'c1', 'c2'])
 ] };
-const tool = (suffix, description, properties, required = [], readOnly = false) => ({
-  name: `coreldraw_${suffix}`, description, inputSchema: object(properties, required),
-  annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false }
-});
+const tool = (suffix, description, properties, required = [], readOnly = false) => defineTool(`coreldraw_${suffix}`, description, properties, required, { readOnly });
 
 export const editorTools = [
   tool('list_objects', 'List active-page objects with scalar bounds and optional group recursion. Returns explicit truncation; maximum 1000 objects.', { recursive: boolean, limit: { type: 'integer', minimum: 1, maximum: 1000 } }, [], true),

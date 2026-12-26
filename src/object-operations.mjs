@@ -1,11 +1,8 @@
+import { defineTool } from './tool-schema.mjs';
 const id = { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER };
 const ids = { type: 'array', items: id, minItems: 1, maxItems: 200, uniqueItems: true };
 const coordinate = { type: 'number', minimum: -1e6, maximum: 1e6 };
-function tool(suffix, description, properties, required, readOnly = false) {
-  return { name: 'coreldraw_' + suffix, description,
-    inputSchema: { type: 'object', properties, required, additionalProperties: false },
-    annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, idempotentHint: readOnly, openWorldHint: false } };
-}
+const tool = (suffix, description, properties, required, readOnly = false) => defineTool('coreldraw_' + suffix, description, properties, required, { readOnly });
 export const objectOperationTools = [
   tool('duplicate_objects', 'Duplicate explicit StaticIDs without changing originals. dx/dy are document-unit offsets per copy, copies defaults to 1. At most 200 copy records and 10000 copied objects including descendants. Rejects overlapping ancestors/descendants. Reports compact surviving-copy summaries on partial native failure.', { ids, dx: coordinate, dy: coordinate, copies: { type: 'integer', minimum: 1, maximum: 100 } }, ['ids']),
   tool('delete_objects', 'Delete explicit StaticIDs after resolving all targets. Rejects overlapping ancestors/descendants. Partial native failures return completed ids; one Undo group, no rollback.', { ids }, ['ids']),

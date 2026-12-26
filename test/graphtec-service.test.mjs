@@ -67,3 +67,19 @@ test('recovery still refuses a matching live process',async t=>{
   await writeFile(path,JSON.stringify({pid:process.pid,status:'in-flight',startedAt:new Date().toISOString()}));
   await assert.rejects(api.clearSendState(options),/still running|active/i);
 });
+test('a hostname shares its resolved address lock and honors records keyed on the typed name',async t=>{
+  const dir=await fixture(t),path=join(dir,'job.json'),saved=await api.saveJob(path,job()),stateDir=join(dir,'state');
+  const {lookup}=await import('node:dns/promises');const {address}=await lookup('localhost');
+  assert.equal(await api.sendStatePath({host:'localhost',port:1,stateDir}),await api.sendStatePath({host:address,port:1,stateDir}));
+  const {createHash}=await import('node:crypto');
+  const legacy=join(stateDir,createHash('sha256').update(JSON.stringify(['localhost',1])).digest('hex')+'.send.json');
+  await writeFile(legacy,JSON.stringify({pid:999999,startedAt:new Date(0).toISOString()}));
+  const options={jobPath:path,host:'localhost',port:1,sha256:saved.sha256,stateDir,aligned:true,panelMatched:true,verifyDevice:true};
+  await assert.rejects(api.sendJob(options),/previous|uncertain/i);
+  assert.equal((await api.clearSendState({...options,acknowledgeUncertain:true})).cleared,true);
+  await assert.rejects(readFile(legacy),{code:'ENOENT'});
+});
+test('an unresolvable cutter host fails before any lock or connection',async t=>{
+  const dir=await fixture(t);
+  await assert.rejects(api.sendStatePath({host:'no-such-cutter.invalid',port:9100,stateDir:dir}),/Cannot resolve/);
+});

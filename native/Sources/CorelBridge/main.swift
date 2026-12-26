@@ -10,7 +10,7 @@ func output(_ value: [String: Any], code: Int32 = 0) -> Never {
 }
 
 let args = CommandLine.arguments
-guard args.count >= 3 else { output(["ok": false, "error": "Usage: coreldraw-bridge status BUNDLE_ID | run BUNDLE_ID SCRIPT_PATH RESPONSE_PREFIX TIMEOUT_SECONDS"], code: 2) }
+guard args.count >= 3 else { output(["ok": false, "error": "Usage: coreldraw-bridge status BUNDLE_ID | diagnose BUNDLE_ID | recover BUNDLE_ID | run BUNDLE_ID SCRIPT_PATH RESPONSE_PREFIX TIMEOUT_SECONDS"], code: 2) }
 let bundleID = args[2]
 let installedURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
 let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
@@ -43,13 +43,15 @@ if args[1] == "status" {
             "recoveryRequired": recovery.required, "scriptInspector": inspector])
 }
 
-if args[1] == "diagnose", let process = running {
+if args[1] == "diagnose" {
+    guard let process = running else { output(["ok": false, "error": "Open CorelDRAW before running diagnostics"], code: 1) }
     guard trusted else { output(["ok": false, "error": "Accessibility permission required"], code: 1) }
     let ui = CorelAccessibility(pid: process.processIdentifier, timeout: 5)
     let elements = ui.elements()
     var activationHits: [[String: Any]] = []
-    for row in elements where ui.string(row, kAXRoleAttribute) == kAXRowRole && ui.label(row) == "CodexMCP" {
-        if let position = ui.attribute(row, kAXPositionAttribute), let size = ui.attribute(row, kAXSizeAttribute) {
+    for row in elements where ui.string(row, kAXRoleAttribute) == kAXRowRole && ui.label(row) == ManagedScript.name {
+        if let position = ui.attribute(row, kAXPositionAttribute), let size = ui.attribute(row, kAXSizeAttribute),
+           CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() {
             var point = CGPoint.zero, dimensions = CGSize.zero
             if AXValueGetValue(position as! AXValue, .cgPoint, &point), AXValueGetValue(size as! AXValue, .cgSize, &dimensions) {
                 point.x += min(dimensions.width / 2, 120); point.y += dimensions.height / 2
@@ -64,7 +66,8 @@ if args[1] == "diagnose", let process = running {
                         for _ in 0..<10 {
                             guard let element = current else { break }
                             ancestors.append(["role": ui.string(element, kAXRoleAttribute), "label": ui.label(element)])
-                            current = ui.attribute(element, kAXParentAttribute).map { $0 as! AXUIElement }
+                            guard let parent = ui.attribute(element, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+                            current = (parent as! AXUIElement)
                         }
                         record["ancestors"] = ancestors
                     }
@@ -120,7 +123,8 @@ guard !recovery.required else {
 process.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
 let scriptDir = ProcessInfo.processInfo.environment["CORELDRAW_SCRIPT_DIR"] ??
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Corel/CorelDRAW Graphics Suite 2021/Draw/Scripts").path
-let managedURL = URL(fileURLWithPath: scriptDir).appendingPathComponent("CodexMCP.js")
+let managedURL = URL(fileURLWithPath: scriptDir).appendingPathComponent(ManagedScript.fileName)
+let legacyURL = URL(fileURLWithPath: scriptDir).appendingPathComponent(ManagedScript.legacyFileName)
 let managedHeader = ManagedScript.header
 let idleScript = ManagedScript.idle
 var result: [String: Any]
@@ -128,8 +132,12 @@ do {
     try FileManager.default.createDirectory(at: managedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     if FileManager.default.fileExists(atPath: managedURL.path) {
         guard try String(contentsOf: managedURL, encoding: .utf8).hasPrefix(managedHeader) else {
-            throw BridgeError("CodexMCP.js exists and is not managed by this server; refusing to overwrite it")
+            throw BridgeError("\(ManagedScript.fileName) exists and is not managed by this server; refusing to overwrite it")
         }
+    }
+    // No recovery is pending here, so a managed script left under the earlier name is inert and ours to remove.
+    if let legacy = try? String(contentsOf: legacyURL, encoding: .utf8), legacy.hasPrefix(managedHeader) {
+        try? FileManager.default.removeItem(at: legacyURL)
     }
     let source = try String(contentsOfFile: path, encoding: .utf8)
     try (managedHeader + source).write(to: managedURL, atomically: true, encoding: .utf8)
